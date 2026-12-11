@@ -109,6 +109,18 @@ public actor SystemAudioTap {
 
     }
 
+    /// Combined meter, analyzer, and revision state returned in one actor hop
+    /// so display polling avoids issuing separate round trips per widget.
+    public struct PollSnapshot: Sendable {
+        public let diagnostics: Diagnostics
+        public let spectrumFrame: SpectrumFrame?
+        public let goniometerSamples: [GoniometerSample]?
+        public let goniometerWritten: UInt64
+        public let sessionGeneration: UInt64
+        public let hardwareRevision: UInt64
+        public let processRevision: UInt64
+    }
+
     public private(set) var state: State = .idle {
         didSet {
             guard state != oldValue else { return }
@@ -166,7 +178,18 @@ public actor SystemAudioTap {
     /// Identifies the session a liveness check was started for, so a check
     /// that was in flight when the path was rebuilt underneath it cannot judge
     /// the new one on the old one's evidence.
-    private var sessionGeneration = 0
+    private var sessionGeneration: UInt64 = 0
+
+    private var cachedOutputDevices: [OutputDeviceInfo] = []
+    private var cachedInputDevices: [InputDeviceInfo] = []
+    private var cachedHardwareRevision: UInt64 = .max
+    private var cachedIsMicHeld: Bool = false
+    private var cachedMicGuardActive: Bool = false
+    private var desiredCorrelationEnabled: Bool = true
+    private var lastGoniometerWritten: UInt64 = 0
+    private var hardwareRevision: UInt64 = 0
+    private var processRevision: UInt64 = 0
+    private var localHardwareRevision: UInt64 = 0
 
     /// The in-flight liveness check: a task that does nothing but sleep and
     /// then deliver a verdict. Cancelled by anything that replaces the session
@@ -255,7 +278,7 @@ public actor SystemAudioTap {
     /// Deliver the verdict. Synchronous by design: it must not still be
     /// running when the recovery it asks for begins, or it would be running
     /// inside the task `rebuild()` cancels — see `recoveryTask`.
-    private func judgeLiveness(generation: Int, buffersBefore before: UInt64) {
+    private func judgeLiveness(generation: UInt64, buffersBefore before: UInt64) {
         // The actor is reentrant, so anything at all may have happened during
         // the window — a device change, a rebuild, the user switching the
         // engine off. Every one of those makes this check's evidence stale,
@@ -322,7 +345,8 @@ public actor SystemAudioTap {
         state = .starting
 
         do {
-            attach(try establishSession())
+            let processes = appMix.entries.isEmpty ? [] : AudioProcesses.all()
+            attach(try establishSession(processes: processes))
         } catch let error as CoreAudioError {
             session = nil
             state = .failed(error)
@@ -343,10 +367,13 @@ public actor SystemAudioTap {
     /// fail. Shared by `start()` and `rebuild()`, which differ only in how
     /// they respond to that failure (`start()` throws once; `rebuild()`
     /// retries with backoff).
-    private func establishSession() throws -> TapSession {
+    private func establishSession(processes: [AudioProcessInfo]) throws -> TapSession {
+        let outputDevice = try AudioDevices.defaultOutputDevice()
         let session = try TapSession.create(
-            controlling: appMix.controlledProcessObjects(among: AudioProcesses.all()),
-            micInputDevice: micDeviceForSession()
+            controlling: appMix.controlledProcessObjects(among: processes),
+            processes: processes,
+            outputDevice: outputDevice,
+            micInputDevice: micDeviceForSession(outputDevice: outputDevice)
         )
         // Publish before starting, so the first buffer already has the
         // right coefficients rather than a buffer of flat audio.
@@ -369,8 +396,11 @@ public actor SystemAudioTap {
     private func attach(_ session: TapSession) {
         self.session = session
         sessionGeneration &+= 1
+        lastGoniometerWritten = 0
+        bumpHardwareRevision()
         session.spectrum.isEnabled = isSpectrumEnabled
         session.goniometerRing.isEnabled = isGoniometerEnabled
+        session.context.setCorrelationEnabled(desiredCorrelationEnabled)
         beginMonitoring(session)
         state = .running(runningInfo(for: session))
         scheduleLivenessCheck()
@@ -382,8 +412,10 @@ public actor SystemAudioTap {
     /// Resolved at build time rather than stored, so a session always folds
     /// in whatever the UID currently names — the same live-resolution
     /// reasoning `selectOutputDevice` documents.
-    private func micDeviceForSession() -> AudioObjectID? {
-        guard micMonitor.isEnabled, !isFeedbackHeld else { return nil }
+    private func micDeviceForSession(outputDevice: AudioObjectID?) -> AudioObjectID? {
+        guard micMonitor.isEnabled, !isFeedbackHeld(outputDevice: outputDevice) else {
+            return nil
+        }
         return AudioDevices.inputDevice(uid: micMonitor.deviceUID)
     }
 
@@ -401,10 +433,21 @@ public actor SystemAudioTap {
     /// because that compares the microphone *actually in the aggregate* against
     /// what this resolves to now. Plugging headphones in therefore releases the
     /// hold and rebuilds with the microphone, with nothing else to write.
+    private func isFeedbackHeld(outputDevice: AudioObjectID?) -> Bool {
+        guard micMonitor.isEnabled, micMonitor.isFeedbackGuardEnabled, let outputDevice else {
+            return false
+        }
+        return AudioDevices.feedbackRisk(ofOutput: outputDevice) == .loudspeaker
+    }
+
     var isFeedbackHeld: Bool {
         guard micMonitor.isEnabled, micMonitor.isFeedbackGuardEnabled else { return false }
-        guard let output = try? AudioDevices.defaultOutputDevice() else { return false }
-        return AudioDevices.feedbackRisk(ofOutput: output) == .loudspeaker
+        syncRevisionsFromMonitor()
+        if cachedHardwareRevision == hardwareRevision, cachedMicGuardActive {
+            return cachedIsMicHeld
+        }
+        let output = session?.outputDeviceID ?? (try? AudioDevices.defaultOutputDevice())
+        return isFeedbackHeld(outputDevice: output)
     }
 
     /// Tear the path down. Safe to call when not running.
@@ -425,6 +468,8 @@ public actor SystemAudioTap {
         session?.tearDown()
         session = nil
         sessionGeneration &+= 1
+        lastGoniometerWritten = 0
+        bumpHardwareRevision()
         state = .stopped
     }
 
@@ -462,14 +507,38 @@ public actor SystemAudioTap {
         // Decided against the *old* values, before they are overwritten, and
         // only meaningful when something is already running — the common case
         // here is a cold start, where there is nothing to rebuild.
-        let needsRebuild =
-            newMonitor.needsRebuild(comparedTo: micMonitor)
-            || session.map {
-                TapSession.boundedProcesses(
-                    newMix.controlledProcessObjects(among: AudioProcesses.all()),
-                    hasMicrophone: $0.hasMicStream
-                ) != $0.requestedProcesses
-            } ?? false
+        let needsMicRebuild = newMonitor.needsRebuild(comparedTo: micMonitor)
+        let needsAppRebuild: Bool
+        if let session, newMix.needsRebuild(comparedTo: appMix) {
+            if newMix.entries.isEmpty {
+                needsAppRebuild = !session.requestedProcesses.isEmpty
+            } else {
+                let processes = await Task.detached(priority: .utility) {
+                    AudioProcesses.all()
+                }.value
+                let liveMicNeedsRebuild = newMonitor.needsRebuild(comparedTo: micMonitor)
+                parameters = newParameters
+                appMix = newMix
+                micMonitor = newMonitor
+                publicationCount &+= 1
+                guard let liveSession = self.session else { return }
+                let liveNeedsRebuild = liveMicNeedsRebuild
+                    || TapSession.boundedProcesses(
+                        appMix.controlledProcessObjects(among: processes),
+                        hasMicrophone: liveSession.hasMicStream
+                    ) != liveSession.requestedProcesses
+                if liveNeedsRebuild {
+                    await rebuild()
+                } else {
+                    liveSession.publish(parameters, appMix: appMix, micMonitor: micMonitor)
+                }
+                return
+            }
+        } else {
+            needsAppRebuild = false
+        }
+
+        let needsRebuild = needsMicRebuild || needsAppRebuild
 
         parameters = newParameters
         appMix = newMix
@@ -486,6 +555,23 @@ public actor SystemAudioTap {
 
     // MARK: - Surviving the real world
 
+    private func syncRevisionsFromMonitor() {
+        let monitorHardware = monitor.hardwareRevision
+        let monitorProcess = monitor.processRevision
+        let combinedHardware = localHardwareRevision &+ monitorHardware
+        if combinedHardware != hardwareRevision {
+            hardwareRevision = combinedHardware
+        }
+        if monitorProcess != processRevision {
+            processRevision = monitorProcess
+        }
+    }
+
+    private func bumpHardwareRevision() {
+        localHardwareRevision &+= 1
+        syncRevisionsFromMonitor()
+    }
+
     private func runningInfo(for session: TapSession) -> RunningInfo {
         RunningInfo(
             outputDeviceName: session.outputDeviceName,
@@ -501,9 +587,23 @@ public actor SystemAudioTap {
         monitor.start()
         monitorTask = Task { [weak self] in
             guard let self else { return }
-            for await _ in self.monitor.events {
-                await self.deviceStateChanged()
+            for await event in self.monitor.events {
+                await self.handleMonitorEvent(event)
             }
+        }
+    }
+
+    private func handleMonitorEvent(_ event: DeviceMonitor.Event) {
+        syncRevisionsFromMonitor()
+        switch event {
+        case .defaultOutputDeviceChanged,
+             .defaultInputDeviceChanged,
+             .deviceListChanged,
+             .sampleRateChanged,
+             .dataSourceChanged:
+            deviceStateChanged()
+        case .processListChanged:
+            break
         }
     }
 
@@ -551,7 +651,9 @@ public actor SystemAudioTap {
             // means right now" is compared against "what is actually in the
             // aggregate" rather than against the saved setting, which does not
             // change when the hardware behind it does.
-            let currentMicUID = micDeviceForSession().flatMap { try? AudioDevices.uid(of: $0) }
+            let currentMicUID = currentDevice.flatMap { device in
+                micDeviceForSession(outputDevice: device).flatMap { try? AudioDevices.uid(of: $0) }
+            }
 
             switch DeviceChangeDecision.decide(
                 runningDeviceUID: session.outputDeviceUID,
@@ -568,6 +670,7 @@ public actor SystemAudioTap {
                     to: sampleRate, parameters: parameters,
                     appMix: appMix, micMonitor: micMonitor
                 )
+                bumpHardwareRevision()
                 state = .running(runningInfo(for: session))
                 // A retune keeps the plumbing, but the device just changed its
                 // rate underneath it, which is reason enough to check the
@@ -625,7 +728,17 @@ public actor SystemAudioTap {
             guard !Task.isCancelled, sessionGeneration == generation,
                   case .starting = state else { return }
             do {
-                attach(try establishSession())
+                let processes: [AudioProcessInfo]
+                if appMix.entries.isEmpty {
+                    processes = []
+                } else {
+                    processes = await Task.detached(priority: .utility) {
+                        AudioProcesses.all()
+                    }.value
+                    guard !Task.isCancelled, sessionGeneration == generation,
+                          case .starting = state else { return }
+                }
+                attach(try establishSession(processes: processes))
                 await recheckAfterRebuild()
                 return
             } catch let error as CoreAudioError {
@@ -712,6 +825,10 @@ public actor SystemAudioTap {
     public func setMicMonitor(_ newMonitor: MicMonitor) async {
         let previous = micMonitor
         micMonitor = newMonitor
+        if (newMonitor.isEnabled && newMonitor.isFeedbackGuardEnabled)
+            != (previous.isEnabled && previous.isFeedbackGuardEnabled) {
+            cachedMicGuardActive = false
+        }
 
         guard let session else {
             // Nothing live to publish onto. If the engine is sitting `.failed`
@@ -752,14 +869,22 @@ public actor SystemAudioTap {
     /// indistinguishable from "the switch does not work" — this is the fix
     /// for exactly that report.
     public func selectOutputDevice(uid: String) throws {
-        guard let device = AudioDevices.outputDevices().first(where: { $0.uid == uid }) else {
+        guard !uid.hasPrefix(AudioDevices.rackAggregateUIDPrefix),
+              let deviceID = AudioDevices.device(forUID: uid),
+              let channels = try? AudioDevices.outputChannelCount(of: deviceID),
+              channels > 0,
+              !AudioDevices.isRackLoop(
+                  uid: uid,
+                  subDeviceUIDs: AudioDevices.aggregateSubDeviceUIDs(of: deviceID)
+              )
+        else {
             throw CoreAudioError(
                 operation: "SystemAudioTap.selectOutputDevice",
                 status: kAudioHardwareBadDeviceError,
                 context: "device \(uid) is no longer in the device list"
             )
         }
-        try AudioDevices.setDefaultOutputDevice(device.objectID)
+        try AudioDevices.setDefaultOutputDevice(deviceID)
     }
 
     /// The applications that actually have a tap of their own right now.
@@ -770,13 +895,7 @@ public actor SystemAudioTap {
     /// application keeps playing through the global tap at its own level. The
     /// panel says so rather than showing a fader that does nothing.
     public func controlledApplicationIDs() -> Set<String> {
-        guard let session else { return [] }
-        return Set(
-            session.controlledProcesses.compactMap { objectID in
-                guard let info = AudioProcesses.info(for: objectID) else { return nil }
-                return info.bundleID ?? "pid:\(info.processID)"
-            }
-        )
+        session?.controlledApplicationIDs ?? []
     }
 
     /// Every process Core Audio can route audio for. Read on demand rather
@@ -786,25 +905,75 @@ public actor SystemAudioTap {
         AudioProcesses.all()
     }
 
-    /// Every value a poller needs, gathered in one hop.
-    ///
-    /// `audioProcesses()`/`outputDevices()`/`inputDevices()` are `nonisolated`
-    /// — cheap to call in the sense that they take no lock, but each one does
-    /// several Core Audio round trips per device or process. `nonisolated`
-    /// means "runs on the caller's executor," so calling them individually
-    /// from a `@MainActor` poll loop ran that work on the main thread, every
-    /// few seconds, forever. Calling them from in here instead runs them on
-    /// this actor's own executor — the isolation of the *caller*, not the
-    /// callee, decides where nonisolated code actually runs — so a poller
-    /// need only `await` this one method and take a single hop back to
-    /// report the result.
-    public func deviceSnapshot() -> DeviceSnapshot {
-        DeviceSnapshot(
-            audioProcesses: audioProcesses(),
-            outputDevices: outputDevices(),
-            inputDevices: inputDevices(),
+    /// Enumerate only the active audio process list off the actor executor.
+    public func processesSnapshot() async -> [AudioProcessInfo] {
+        await Task.detached(priority: .utility) {
+            AudioProcesses.all()
+        }.value
+    }
+
+    /// Return cached hardware lists (refreshing only when `hardwareRevision`
+    /// changed) without scanning audio processes.
+    public func hardwareSnapshot() async -> DeviceSnapshot {
+        await deviceSnapshot(includeProcesses: false)
+    }
+
+    /// Every value a poller needs, gathered in one hop while keeping blocking
+    /// HAL enumeration off the actor's executor.
+    public func deviceSnapshot(includeProcesses: Bool = true) async -> DeviceSnapshot {
+        syncRevisionsFromMonitor()
+        let revisionAtStart = hardwareRevision
+        let micGuardActive = micMonitor.isEnabled && micMonitor.isFeedbackGuardEnabled
+        let needsDevicesRefresh = cachedHardwareRevision != revisionAtStart
+        let needsMicHeldRefresh = micGuardActive && (needsDevicesRefresh || !cachedMicGuardActive)
+        let runningOutputID = session?.outputDeviceID
+
+        if needsDevicesRefresh || needsMicHeldRefresh || includeProcesses {
+            let (devices, isHeld, processes) = await Task.detached(priority: .utility) {
+                let devices = needsDevicesRefresh ? AudioDevices.allDevices() : nil
+                let isHeld: Bool?
+                if needsMicHeldRefresh {
+                    let output = runningOutputID ?? (try? AudioDevices.defaultOutputDevice())
+                    isHeld = output.map {
+                        AudioDevices.feedbackRisk(ofOutput: $0) == .loudspeaker
+                    } ?? false
+                } else {
+                    isHeld = nil
+                }
+                let processes = includeProcesses ? AudioProcesses.all() : []
+                return (devices, isHeld, processes)
+            }.value
+
+            if let devices {
+                cachedOutputDevices = devices.outputs
+                cachedInputDevices = devices.inputs
+                cachedHardwareRevision = revisionAtStart
+                if !needsMicHeldRefresh {
+                    cachedIsMicHeld = false
+                    cachedMicGuardActive = false
+                }
+            }
+            if let isHeld {
+                cachedIsMicHeld = isHeld
+                cachedMicGuardActive = true
+            }
+
+            let liveMicGuardActive = micMonitor.isEnabled && micMonitor.isFeedbackGuardEnabled
+            return DeviceSnapshot(
+                audioProcesses: processes,
+                outputDevices: cachedOutputDevices,
+                inputDevices: cachedInputDevices,
+                controlledApplicationIDs: controlledApplicationIDs(),
+                isMicHeldForFeedback: liveMicGuardActive ? cachedIsMicHeld : false
+            )
+        }
+
+        return DeviceSnapshot(
+            audioProcesses: [],
+            outputDevices: cachedOutputDevices,
+            inputDevices: cachedInputDevices,
             controlledApplicationIDs: controlledApplicationIDs(),
-            isMicHeldForFeedback: isMicHeldForFeedback()
+            isMicHeldForFeedback: micGuardActive ? cachedIsMicHeld : false
         )
     }
 
@@ -815,6 +984,7 @@ public actor SystemAudioTap {
     /// different set of taps, which means a new aggregate device — so that
     /// case, and only that case, rebuilds.
     public func setAppMix(_ newMix: AppMix) async {
+        let previous = appMix
         appMix = newMix
         guard let session else {
             // No live session to publish onto or rebuild. If the engine is
@@ -828,12 +998,35 @@ public actor SystemAudioTap {
             return
         }
 
-        let wanted = TapSession.boundedProcesses(
-            newMix.controlledProcessObjects(among: AudioProcesses.all()),
-            hasMicrophone: session.hasMicStream
-        )
-        if wanted == session.requestedProcesses {
+        guard newMix.needsRebuild(comparedTo: previous) else {
             session.publish(parameters, appMix: appMix, micMonitor: micMonitor)
+            return
+        }
+
+        if newMix.entries.isEmpty {
+            if session.requestedProcesses.isEmpty {
+                session.publish(parameters, appMix: appMix, micMonitor: micMonitor)
+            } else {
+                await rebuild()
+            }
+            return
+        }
+
+        let processes = await Task.detached(priority: .utility) {
+            AudioProcesses.all()
+        }.value
+
+        guard let currentSession = self.session else {
+            if case .failed = state { await rebuild() }
+            return
+        }
+
+        let wanted = TapSession.boundedProcesses(
+            appMix.controlledProcessObjects(among: processes),
+            hasMicrophone: currentSession.hasMicStream
+        )
+        if wanted == currentSession.requestedProcesses {
+            currentSession.publish(parameters, appMix: appMix, micMonitor: micMonitor)
         } else {
             await rebuild()
         }
@@ -866,6 +1059,13 @@ public actor SystemAudioTap {
         session?.spectrum.isEnabled = enabled
     }
 
+    /// Enable or disable stereo phase-correlation accumulation on the audio
+    /// thread, carried across session rebuilds.
+    public func setCorrelationEnabled(_ enabled: Bool) {
+        desiredCorrelationEnabled = enabled
+        session?.context.setCorrelationEnabled(enabled)
+    }
+
     /// The newest band levels, or nil if nothing has been published since
     /// `sequence`.
     ///
@@ -873,7 +1073,7 @@ public actor SystemAudioTap {
     /// display rate and still only touch its observable state when the
     /// analyzer has actually produced something.
     public func spectrumFrame(after sequence: UInt64) -> SpectrumFrame? {
-        session?.spectrum.latestFrame(after: sequence)
+        session?.spectrum.pollFrame(after: sequence)
     }
 
     // MARK: - Goniometer
@@ -895,8 +1095,8 @@ public actor SystemAudioTap {
 
     /// The most recent `Self.goniometerWindow` stereo pairs, oldest first, or
     /// nil if the ring has not filled yet or the copy was torn — both
-    /// handled the same way `SpectrumEngine.tick()` handles them: skip this
-    /// poll, the next one is milliseconds away.
+    /// handled the same way `SpectrumEngine.pollFrame(after:)` handles them:
+    /// skip this poll, the next one is milliseconds away.
     ///
     /// Unlike the spectrum, this is a plain copy rather than a transform, so
     /// it is read directly here rather than through a dedicated queue the way
@@ -904,6 +1104,47 @@ public actor SystemAudioTap {
     /// thread of its own.
     public func goniometerSnapshot() -> [GoniometerSample]? {
         session?.goniometerRing.snapshot(count: Self.goniometerWindow)
+    }
+
+    /// Poll diagnostics, optional spectrum, optional goniometer, and change
+    /// revisions in a single cross-actor call.
+    public func pollSnapshot(
+        includeSpectrum: Bool,
+        spectrumAfter: UInt64,
+        includeGoniometer: Bool,
+        goniometerAfter: UInt64
+    ) -> PollSnapshot {
+        syncRevisionsFromMonitor()
+        let currentDiagnostics = diagnostics()
+        let spectrumFrame = includeSpectrum
+            ? session?.spectrum.pollFrame(after: spectrumAfter)
+            : nil
+
+        let goniometerSamples: [GoniometerSample]?
+        let goniometerWritten: UInt64
+        if includeGoniometer,
+           let result = session?.goniometerRing.snapshot(
+               count: Self.goniometerWindow,
+               after: goniometerAfter
+           )
+        {
+            goniometerSamples = result.samples
+            goniometerWritten = result.written
+            lastGoniometerWritten = result.written
+        } else {
+            goniometerSamples = nil
+            goniometerWritten = lastGoniometerWritten
+        }
+
+        return PollSnapshot(
+            diagnostics: currentDiagnostics,
+            spectrumFrame: spectrumFrame,
+            goniometerSamples: goniometerSamples,
+            goniometerWritten: goniometerWritten,
+            sessionGeneration: sessionGeneration,
+            hardwareRevision: hardwareRevision,
+            processRevision: processRevision
+        )
     }
 
     /// Read the audio thread's counters. Cheap enough to poll at frame rate.
@@ -919,8 +1160,7 @@ public actor SystemAudioTap {
             )
         }
         let peaks = context.drainPeaks()
-        let vu = context.drainVU()
-        let correlation = context.drainCorrelation()
+        let meters = context.drainMeters()
         return Diagnostics(
             framesRendered: context.framesRendered,
             buffersRendered: context.buffersRendered,
@@ -930,9 +1170,9 @@ public actor SystemAudioTap {
             dspFaults: context.dspFaults,
             peakLeft: peaks.left,
             peakRight: peaks.right,
-            vuLeft: vu.leftAverage,
-            vuRight: vu.rightAverage,
-            correlation: correlation,
+            vuLeft: meters.vuLeft,
+            vuRight: meters.vuRight,
+            correlation: meters.correlation,
             compressorReductionDecibels: context.compressorReductionDecibels,
             limiterReductionDecibels: context.limiterReductionDecibels,
             feedbackDuckDecibels: context.feedbackDuckDecibels,

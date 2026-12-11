@@ -39,51 +39,40 @@ public enum DSPChain {
         for parameters: DSPParameters,
         sampleRate: Double
     ) -> [BiquadCoefficients] {
-        let parameters = parameters.normalised()
-        var sections: [BiquadCoefficients] = []
-        sections.reserveCapacity(sectionCount)
+        sections(forNormalised: parameters.normalised(), sampleRate: sampleRate)
+    }
 
-        sections.append(
-            .lowShelf(
-                frequency: DSPParameters.toneBassFrequency,
-                gainDecibels: parameters.effectiveToneBassDecibels,
-                sampleRate: sampleRate
-            )
-        )
-        sections.append(
-            .highShelf(
-                frequency: DSPParameters.toneTrebleFrequency,
-                gainDecibels: parameters.effectiveToneTrebleDecibels,
-                sampleRate: sampleRate
-            )
-        )
-
-        for band in 0..<EQBank.bandCount {
-            sections.append(
-                EQBank.coefficients(
-                    forBand: band,
-                    gainDecibels: parameters.bandGains[band],
-                    sampleRate: sampleRate
-                )
-            )
+    static func sections(
+        forNormalised parameters: DSPParameters, sampleRate: Double
+    ) -> [BiquadCoefficients] {
+        (0..<sectionCount).map { index in
+            coefficients(at: index, gain: sectionGain(at: index, parameters: parameters), sampleRate: sampleRate)
         }
+    }
 
-        sections.append(
-            .lowShelf(
-                frequency: DSPParameters.boostBassFrequency,
-                gainDecibels: parameters.boostBassDecibels,
-                sampleRate: sampleRate
-            )
-        )
-        sections.append(
-            .highShelf(
-                frequency: DSPParameters.boostTrebleFrequency,
-                gainDecibels: parameters.boostTrebleDecibels,
-                sampleRate: sampleRate
-            )
-        )
+    static func sectionGain(at index: Int, parameters: DSPParameters) -> Double {
+        switch index {
+        case toneBassSection: return parameters.effectiveToneBassDecibels
+        case toneTrebleSection: return parameters.effectiveToneTrebleDecibels
+        case boostBassSection: return parameters.boostBassDecibels
+        case boostTrebleSection: return parameters.boostTrebleDecibels
+        default: return parameters.bandGains[index - eqSectionStart]
+        }
+    }
 
-        return sections
+    static func coefficients(at index: Int, gain: Double, sampleRate: Double) -> BiquadCoefficients {
+        switch index {
+        case toneBassSection:
+            return .lowShelf(frequency: DSPParameters.toneBassFrequency, gainDecibels: gain, sampleRate: sampleRate)
+        case toneTrebleSection:
+            return .highShelf(frequency: DSPParameters.toneTrebleFrequency, gainDecibels: gain, sampleRate: sampleRate)
+        case boostBassSection:
+            return .lowShelf(frequency: DSPParameters.boostBassFrequency, gainDecibels: gain, sampleRate: sampleRate)
+        case boostTrebleSection:
+            return .highShelf(frequency: DSPParameters.boostTrebleFrequency, gainDecibels: gain, sampleRate: sampleRate)
+        default:
+            return EQBank.coefficients(forBand: index - eqSectionStart, gainDecibels: gain, sampleRate: sampleRate)
+        }
     }
 }
 
@@ -101,6 +90,12 @@ struct DSPBlock {
     /// EQ is symmetric, and only the output gains differ.
     var sections: SectionStorage = DSPBlock.identitySections
 
+    /// Indices in cascade order, omitting sections whose coefficients are
+    /// exactly the identity. A generation identifies the installed EQ design.
+    var activeSectionIndices: SectionIndexStorage = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    var activeSectionCount: Int32 = 0
+    var designGeneration: UInt64 = 0
+
     /// Per-stream gain, indexed the same way as the aggregate's tap list:
     /// slot 0 is the global tap, 1… are individually controlled applications.
     /// Applied before the mix, so per-app volume is a source control while
@@ -110,6 +105,7 @@ struct DSPBlock {
 
     /// Preamp trim, volume, and headroom compensation, folded together.
     var outputGain: Float = 1
+    var headroomGain: Double = 1
     var leftGain: Float = 1
     var rightGain: Float = 1
     var isBypassed: Bool = false
@@ -168,6 +164,11 @@ struct DSPBlock {
         BiquadCoefficients, BiquadCoefficients
     )
 
+    typealias SectionIndexStorage = (
+        Int32, Int32, Int32, Int32, Int32, Int32, Int32,
+        Int32, Int32, Int32, Int32, Int32, Int32, Int32
+    )
+
     typealias StreamGainStorage = (
         Float, Float, Float, Float, Float, Float, Float, Float,
         Float, Float, Float, Float, Float, Float, Float, Float
@@ -192,6 +193,15 @@ extension UnsafeMutablePointer<DSPBlock> {
         UnsafeMutableBufferPointer(
             start: UnsafeMutableRawPointer(self)
                 .assumingMemoryBound(to: BiquadCoefficients.self),
+            count: DSPChain.sectionCount
+        )
+    }
+
+    @inline(__always)
+    var activeSectionIndicesBuffer: UnsafeMutableBufferPointer<Int32> {
+        let offset = MemoryLayout<DSPBlock>.offset(of: \.activeSectionIndices)!
+        return UnsafeMutableBufferPointer(
+            start: UnsafeMutableRawPointer(self).advanced(by: offset).assumingMemoryBound(to: Int32.self),
             count: DSPChain.sectionCount
         )
     }
@@ -228,75 +238,136 @@ extension UnsafeMutablePointer<DSPBlock> {
     /// Fill this block from user-facing parameters. Off the audio thread —
     /// `pow`, `sin` and `cos` have no business in an IOProc.
     func compile(from parameters: DSPParameters, sampleRate: Double) {
-        let parameters = parameters.normalised()
-        let sampleRate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : 48_000
-        pointee.sampleRate = sampleRate
-        pointee.smoothingCoefficient = DSPRenderState.smoothingCoefficient(forSampleRate: sampleRate)
-        pointee.reverbCrossfadeCoefficient = Reverb.crossfadeCoefficient(forSampleRate: sampleRate)
-        pointee.delayCrossfadeCoefficient = Delay.crossfadeCoefficient(forSampleRate: sampleRate)
-        let sections = sectionsBuffer
+        let rate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : 48_000
+        compile(normalised: parameters.normalised(), replacing: nil, sampleRate: rate)
+    }
 
-        // One `FrequencyResponse`, used for both the sections and the headroom
-        // sweep below. It holds exactly the section list `DSPChain.sections`
-        // produces — it is built from that same call — so asking it for both is
-        // one design pass rather than two, and guarantees by construction that
-        // the headroom figure describes the filters actually being installed.
-        let response = FrequencyResponse(parameters: parameters, sampleRate: sampleRate)
-        let designed = response.sections
-        for index in 0..<DSPChain.sectionCount {
-            sections[index] = designed[index]
+    /// Update this block in place, reusing the previous design at the same rate.
+    func compile(normalised parameters: DSPParameters, replacing previous: DSPParameters?, sampleRate: Double) {
+        let previous = pointee.sampleRate == sampleRate ? previous : nil
+        if previous == nil {
+            pointee.sampleRate = sampleRate
+            pointee.smoothingCoefficient = DSPRenderState.smoothingCoefficient(forSampleRate: sampleRate)
+            pointee.reverbCrossfadeCoefficient = Reverb.crossfadeCoefficient(forSampleRate: sampleRate)
+            pointee.delayCrossfadeCoefficient = Delay.crossfadeCoefficient(forSampleRate: sampleRate)
         }
 
-        // Headroom compensation is a cut applied at the output stage, on top
-        // of preamp and volume — never a reason to touch the sections
-        // themselves, which stay exactly what the panel says they are.
-        let headroom = response.headroomCompensationDecibels(
-            isEnabled: parameters.isHeadroomCompensationEnabled
-        )
-        let channelGains = parameters.channelGains
-        pointee.outputGain = Float(parameters.outputGain * pow(10, -headroom / 20))
-        pointee.leftGain = Float(channelGains.left)
-        pointee.rightGain = Float(channelGains.right)
+        let sections = sectionsBuffer
+        var sectionsChanged = false
+        for index in 0..<DSPChain.sectionCount {
+            let gain = DSPChain.sectionGain(at: index, parameters: parameters)
+            if let previous, gain == DSPChain.sectionGain(at: index, parameters: previous) {
+                continue
+            }
+            let design = DSPChain.coefficients(at: index, gain: gain, sampleRate: sampleRate)
+            if sections[index] != design {
+                sections[index] = design
+                sectionsChanged = true
+            }
+        }
+
+        if sectionsChanged {
+            let active = activeSectionIndicesBuffer
+            var count = 0
+            for index in 0..<DSPChain.sectionCount where sections[index] != .identity {
+                active[count] = Int32(index)
+                count += 1
+            }
+            pointee.activeSectionCount = Int32(count)
+            pointee.designGeneration &+= 1
+        }
+
+        // Headroom compensation is an output cut. Sweep the installed design,
+        // excluding the flat preamp offset, only when its peak can change.
+        let headroomChanged = sectionsChanged
+            || previous?.isHeadroomCompensationEnabled != parameters.isHeadroomCompensationEnabled
+        if headroomChanged {
+            if parameters.isHeadroomCompensationEnabled, pointee.activeSectionCount > 0 {
+                let response = FrequencyResponse(
+                    sections: Array(sections), offsetDecibels: 0, sampleRate: sampleRate
+                )
+                pointee.headroomGain = pow(10, -max(0, response.maximumGainDecibels) / 20)
+            } else {
+                pointee.headroomGain = 1
+            }
+        }
+        if headroomChanged || previous?.preampDecibels != parameters.preampDecibels
+            || previous?.volume != parameters.volume {
+            pointee.outputGain = Float(parameters.outputGain * pointee.headroomGain)
+        }
+        if previous?.balance != parameters.balance {
+            let channelGains = parameters.channelGains
+            pointee.leftGain = Float(channelGains.left)
+            pointee.rightGain = Float(channelGains.right)
+        }
         pointee.isBypassed = parameters.isBypassed
 
-        pointee.saturation = SaturationCoefficients.compile(
-            driveDecibels: parameters.saturationDriveDecibels,
-            mix: parameters.saturationMixAmount,
-            isEnabled: parameters.isSaturationEnabled
-        )
-        pointee.compressor = CompressorCoefficients.compile(
-            thresholdDecibels: parameters.compressorThresholdDecibels,
-            ratio: parameters.compressorRatio,
-            attackMilliseconds: parameters.compressorAttackMilliseconds,
-            releaseMilliseconds: parameters.compressorReleaseMilliseconds,
-            makeupDecibels: parameters.compressorMakeupDecibels,
-            isEnabled: parameters.isCompressorEnabled,
-            sampleRate: sampleRate
-        )
-        pointee.reverb = ReverbCoefficients.compile(
-            preset: parameters.reverbPreset,
-            wetAmount: parameters.reverbWetAmount,
-            isEnabled: parameters.isReverbEnabled,
-            sampleRate: sampleRate
-        )
-        pointee.delay = DelayCoefficients.compile(
-            preset: parameters.delayPreset,
-            wetAmount: parameters.delayWetAmount,
-            isEnabled: parameters.isDelayEnabled,
-            sampleRate: sampleRate
-        )
-        pointee.widthGain = Float(parameters.stereoWidth)
-        pointee.crossfeed = CrossfeedCoefficients.compile(
-            amount: parameters.crossfeedAmount,
-            isEnabled: parameters.isCrossfeedEnabled,
-            sampleRate: sampleRate
-        )
-        pointee.limiter = LimiterCoefficients.compile(
-            ceilingDecibels: parameters.limiterCeilingDecibels,
-            releaseMilliseconds: parameters.limiterReleaseMilliseconds,
-            isEnabled: parameters.isLimiterEnabled,
-            sampleRate: sampleRate
-        )
+        if previous?.saturationDriveDecibels != parameters.saturationDriveDecibels
+            || previous?.saturationMixAmount != parameters.saturationMixAmount
+            || previous?.isSaturationEnabled != parameters.isSaturationEnabled {
+            pointee.saturation = SaturationCoefficients.compile(
+                driveDecibels: parameters.saturationDriveDecibels,
+                mix: parameters.saturationMixAmount,
+                isEnabled: parameters.isSaturationEnabled
+            )
+        }
+        if previous?.compressorThresholdDecibels != parameters.compressorThresholdDecibels
+            || previous?.compressorRatio != parameters.compressorRatio
+            || previous?.compressorAttackMilliseconds != parameters.compressorAttackMilliseconds
+            || previous?.compressorReleaseMilliseconds != parameters.compressorReleaseMilliseconds
+            || previous?.compressorMakeupDecibels != parameters.compressorMakeupDecibels
+            || previous?.isCompressorEnabled != parameters.isCompressorEnabled {
+            pointee.compressor = CompressorCoefficients.compile(
+                thresholdDecibels: parameters.compressorThresholdDecibels,
+                ratio: parameters.compressorRatio,
+                attackMilliseconds: parameters.compressorAttackMilliseconds,
+                releaseMilliseconds: parameters.compressorReleaseMilliseconds,
+                makeupDecibels: parameters.compressorMakeupDecibels,
+                isEnabled: parameters.isCompressorEnabled,
+                sampleRate: sampleRate
+            )
+        }
+        if previous?.reverbPreset != parameters.reverbPreset
+            || previous?.reverbWetAmount != parameters.reverbWetAmount
+            || previous?.isReverbEnabled != parameters.isReverbEnabled {
+            pointee.reverb = ReverbCoefficients.compile(
+                preset: parameters.reverbPreset,
+                wetAmount: parameters.reverbWetAmount,
+                isEnabled: parameters.isReverbEnabled,
+                sampleRate: sampleRate
+            )
+        }
+        if previous?.delayPreset != parameters.delayPreset
+            || previous?.delayWetAmount != parameters.delayWetAmount
+            || previous?.isDelayEnabled != parameters.isDelayEnabled {
+            pointee.delay = DelayCoefficients.compile(
+                preset: parameters.delayPreset,
+                wetAmount: parameters.delayWetAmount,
+                isEnabled: parameters.isDelayEnabled,
+                sampleRate: sampleRate
+            )
+        }
+        if previous?.stereoWidth != parameters.stereoWidth {
+            pointee.widthGain = Float(parameters.stereoWidth)
+        }
+        if previous?.crossfeedAmount != parameters.crossfeedAmount
+            || previous?.isCrossfeedEnabled != parameters.isCrossfeedEnabled {
+            pointee.crossfeed = CrossfeedCoefficients.compile(
+                amount: parameters.crossfeedAmount,
+                isEnabled: parameters.isCrossfeedEnabled,
+                sampleRate: sampleRate
+            )
+        }
+        if previous?.limiterCeilingDecibels != parameters.limiterCeilingDecibels
+            || previous?.limiterReleaseMilliseconds != parameters.limiterReleaseMilliseconds
+            || previous?.isLimiterEnabled != parameters.isLimiterEnabled {
+            pointee.limiter = LimiterCoefficients.compile(
+                ceilingDecibels: parameters.limiterCeilingDecibels,
+                releaseMilliseconds: parameters.limiterReleaseMilliseconds,
+                isEnabled: parameters.isLimiterEnabled,
+                sampleRate: sampleRate
+            )
+        }
     }
 }
 
@@ -376,12 +447,11 @@ final class ParameterPublisher {
         let slot = slots.advanced(by: Int(writeIndex))
         let parameters = parameters.normalised()
         let sampleRate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : 48_000
+        slot.pointee = compiledBlock
         if compiledParameters != parameters || compiledBlock.sampleRate != sampleRate {
-            slot.compile(from: parameters, sampleRate: sampleRate)
+            slot.compile(normalised: parameters, replacing: compiledParameters, sampleRate: sampleRate)
             compiledBlock = slot.pointee
             compiledParameters = parameters
-        } else {
-            slot.pointee = compiledBlock
         }
         slot.applyStreamGains(streamGains)
         slot.pointee.feedback = feedback

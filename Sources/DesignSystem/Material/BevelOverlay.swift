@@ -79,14 +79,19 @@ extension View {
     /// The alternative — a hardcoded offset — is the single most common way
     /// this kind of interface falls apart, because the eye reads the
     /// *disagreement* between two shadows long before it reads either one.
+    @ViewBuilder
     func litShadow(height: CGFloat, lighting: ThemeLighting, color: Color) -> some View {
-        let offset = lighting.shadowOffset(forHeight: height)
-        return shadow(
-            color: color.opacity(lighting.shadowStrength),
-            radius: lighting.shadowRadius(forHeight: height),
-            x: offset.width,
-            y: offset.height
-        )
+        if height > 0, lighting.shadowStrength > 0 {
+            let offset = lighting.shadowOffset(forHeight: height)
+            self.shadow(
+                color: color.opacity(lighting.shadowStrength),
+                radius: lighting.shadowRadius(forHeight: height),
+                x: offset.width,
+                y: offset.height
+            )
+        } else {
+            self
+        }
     }
 }
 
@@ -104,30 +109,27 @@ struct EngravedText: ViewModifier {
 
     let engraving: ThemeEngraving
 
+    @ViewBuilder
     func body(content: Content) -> some View {
         // Silkscreen has no relief, and neither does the reduced-transparency
         // path — where the point is to remove exactly this kind of subtle
         // layered effect.
-        guard engraving.hasRelief, !reduceTransparency else {
-            return AnyView(content.foregroundStyle(fillColor ?? theme.colors.labelPrimary))
-        }
+        if engraving.hasRelief, !reduceTransparency {
+            let lighting = theme.lighting
+            // One point, the depth of an actual engraving. More than this stops
+            // reading as a cut and starts reading as a drop shadow.
+            let d = lighting.shadowDirection
+            let depth: CGFloat = 1
+            let lit = CGSize(width: -d.width * depth, height: -d.height * depth)
+            let unlit = CGSize(width: d.width * depth, height: d.height * depth)
 
-        let lighting = theme.lighting
-        // One point, the depth of an actual engraving. More than this stops
-        // reading as a cut and starts reading as a drop shadow.
-        let d = lighting.shadowDirection
-        let depth: CGFloat = 1
-        let lit = CGSize(width: -d.width * depth, height: -d.height * depth)
-        let unlit = CGSize(width: d.width * depth, height: d.height * depth)
+            // Engraved: the far wall of the groove catches light, the near wall
+            // is in shadow. Embossed is the same two, swapped.
+            let (shadowOffset, highlightOffset) = switch engraving {
+            case .embossed: (lit, unlit)
+            default: (unlit, lit)
+            }
 
-        // Engraved: the far wall of the groove catches light, the near wall
-        // is in shadow. Embossed is the same two, swapped.
-        let (shadowOffset, highlightOffset) = switch engraving {
-        case .embossed: (lit, unlit)
-        default: (unlit, lit)
-        }
-
-        return AnyView(
             content
                 .foregroundStyle(fillColor ?? theme.colors.labelPrimary)
                 .background(
@@ -140,7 +142,9 @@ struct EngravedText: ViewModifier {
                         .foregroundStyle(theme.colors.panelShadow.opacity(0.65))
                         .offset(x: shadowOffset.width, y: shadowOffset.height)
                 )
-        )
+        } else {
+            content.foregroundStyle(fillColor ?? theme.colors.labelPrimary)
+        }
     }
 
     /// `.etched` carries its own paint; everything else takes the panel's

@@ -27,30 +27,37 @@ public struct PhaseMeter: View {
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            let center = width * 0.5
-            let head = width * clamp(position)
-            let tickWidth: CGFloat = theme.chrome.borderWidth > 0 ? 2 : 1
+        Canvas(opaque: false) { context, size in
+            guard size.width > 0, size.height > 0 else { return }
 
-            ZStack(alignment: .leading) {
-                Rectangle().fill(theme.colors.controlTrack)
+            let corner = theme.chrome.cornerRadius / 2
+            let bounds = CGRect(origin: .zero, size: size)
+            let clipPath = corner > 0
+                ? Path(roundedRect: bounds, cornerRadius: corner)
+                : Path(bounds)
 
-                Rectangle()
-                    .fill(isDimmed ? theme.colors.controlIdle : fillColor)
-                    .frame(width: abs(head - center))
-                    .offset(x: min(head, center))
+            context.clip(to: clipPath)
+            context.fill(Path(bounds), with: .color(theme.colors.controlTrack))
 
-                // The meter's own zero — unrelated channels, or nothing
-                // playing at all. Drawn over the fill rather than under it,
-                // so it stays visible even when the reading sits right on
-                // top of center.
-                Rectangle()
-                    .fill(isDimmed ? theme.colors.controlIdle : theme.colors.panelBorder)
-                    .frame(width: tickWidth)
-                    .offset(x: center - tickWidth / 2)
+            let center = size.width * 0.5
+            let head = size.width * clamp(position)
+            let barWidth = abs(head - center)
+            if barWidth > 0 {
+                context.fill(
+                    Path(CGRect(x: min(head, center), y: 0, width: barWidth, height: size.height)),
+                    with: .color(isDimmed ? theme.colors.controlIdle : fillColor)
+                )
             }
-            .clipShape(RoundedRectangle(cornerRadius: theme.chrome.cornerRadius / 2))
+
+            // The meter's own zero — unrelated channels, or nothing
+            // playing at all. Drawn over the fill rather than under it,
+            // so it stays visible even when the reading sits right on
+            // top of center.
+            let tickWidth: CGFloat = theme.chrome.borderWidth > 0 ? 2 : 1
+            context.fill(
+                Path(CGRect(x: center - tickWidth / 2, y: 0, width: tickWidth, height: size.height)),
+                with: .color(isDimmed ? theme.colors.controlIdle : theme.colors.panelBorder)
+            )
         }
         .frame(height: theme.metrics.meterHeight)
         // No implicit animation — the ballistic upstream is the only

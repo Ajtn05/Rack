@@ -68,23 +68,7 @@ struct LimiterPanel: View {
                     ),
                 ])
 
-                // Lit only while it is actually catching something, outside
-                // the knob grid rather than a third column in it — a plain
-                // reading, not a control, the same relationship the
-                // amplifier's own Cut readout has to Auto Headroom. A limiter
-                // that never lights is one staying out of the way; one lit
-                // constantly says something upstream is too hot.
-                HStack(spacing: engine.theme.metrics.controlSpacing) {
-                    LabelledReadout(
-                        "Reduction",
-                        Readout(
-                            engine.isLimiting ? engine.limiterReductionDisplay : "—",
-                            unit: "dB",
-                            characterCount: 5
-                        )
-                    )
-                    Spacer(minLength: 0)
-                }
+                LimiterReductionReadout(engine: engine)
             }
         }
     }
@@ -102,24 +86,7 @@ struct CompressorPanel: View {
             ) { _ in engine.isCompressorEnabled.toggle() }
         } content: {
             VStack(alignment: .leading, spacing: engine.theme.metrics.controlSpacing) {
-                HStack(spacing: engine.theme.metrics.controlSpacing) {
-                    NeedleMeter(
-                        position: engine.compressorGainReductionPosition,
-                        // Never triggers — real gain-reduction meters have no
-                        // red zone, they are a plain deflection reading.
-                        warningThreshold: 1.01,
-                        marks: NeedleMeter.gainReductionMarks,
-                        caption: "GR",
-                        isDimmed: engine.isAnalyzerDimmed
-                    )
-                    .frame(maxWidth: .infinity)
-                    .help("Gain reduction — how much the compressor is turning the signal down right now.")
-
-                    LabelledReadout(
-                        "Reduction",
-                        Readout(engine.compressorGainReductionDisplay, unit: "dB", characterCount: 5)
-                    )
-                }
+                CompressorReductionStrip(engine: engine)
 
                 KnobBank(engine: engine, controls: [
                     ParameterControl(
@@ -159,5 +126,48 @@ struct CompressorPanel: View {
 
     private var status: String? {
         engine.status.isRunning ? nil : engine.status.displayName
+    }
+}
+
+private struct LimiterReductionReadout: View {
+    let engine: EngineController
+
+    var body: some View {
+        HStack(spacing: engine.theme.metrics.controlSpacing) {
+            LabelledReadout(
+                "Reduction",
+                Readout(
+                    engine.isLimiting ? engine.limiterReductionDisplay : "—",
+                    unit: "dB",
+                    characterCount: 5
+                )
+            )
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct CompressorReductionStrip: View {
+    let engine: EngineController
+
+    var body: some View {
+        HStack(spacing: engine.theme.metrics.controlSpacing) {
+            NeedleMeter(
+                position: engine.compressorGainReductionPosition,
+                // Never triggers — real gain-reduction meters have no
+                // red zone, they are a plain deflection reading.
+                warningThreshold: 1.01,
+                marks: NeedleMeter.gainReductionMarks,
+                caption: "GR",
+                isDimmed: engine.isAnalyzerDimmed
+            )
+            .frame(maxWidth: .infinity)
+            .help("Gain reduction — how much the compressor is turning the signal down right now.")
+
+            LabelledReadout(
+                "Reduction",
+                Readout(engine.compressorGainReductionDisplay, unit: "dB", characterCount: 5)
+            )
+        }
     }
 }

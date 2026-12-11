@@ -50,19 +50,17 @@ extension EngineController {
             parameters: parameters,
             sampleRate: readout.sampleRate
         )
-        let magnitudes = response.magnitudeResponse(at: Self.curveFrequencies)
-
-        responseCurve = zip(Self.curvePositions, magnitudes).map { position, decibels in
-            ResponseCurve.Point(position: position, value: decibels)
-        }
-
-        // Asked of the response already built rather than of the parameters,
-        // which would construct a second, identical one and sweep it again.
-        // The two sweeps were the same 120-point, fourteen-section pass over
-        // the same filters, and this runs on every frame of a slider drag.
-        headroomCompensationDecibels = response.headroomCompensationDecibels(
-            isEnabled: parameters.isHeadroomCompensationEnabled
+        let sample = response.sampleCurveAndHeadroom(
+            frequencies: Self.curveFrequencies,
+            isHeadroomEnabled: parameters.isHeadroomCompensationEnabled
         )
+        let points = zip(Self.curvePositions, sample.magnitudesDecibels).map {
+            ResponseCurve.Point(position: $0, value: $1)
+        }
+        if points != responseCurve { responseCurve = points }
+        if headroomCompensationDecibels != sample.headroomDecibels {
+            headroomCompensationDecibels = sample.headroomDecibels
+        }
     }
 
     /// Decade markers, plus the unlabelled thirds between them.
@@ -70,7 +68,9 @@ extension EngineController {
     /// Labelling every gridline on a plot this small turns the bottom edge into
     /// a wall of text; labelling none makes the curve unreadable. The decades
     /// are named and the rest are there to be counted against.
-    public var responseGridlines: [ResponseCurve.Gridline] {
+    public var responseGridlines: [ResponseCurve.Gridline] { Self.cachedResponseGridlines }
+
+    private static let cachedResponseGridlines: [ResponseCurve.Gridline] = {
         let labelled: [(Double, String)] = [(100, "100"), (1000, "1k"), (10_000, "10k")]
         let plain: [Double] = [50, 200, 500, 2000, 5000]
 
@@ -84,14 +84,14 @@ extension EngineController {
                 position: FrequencyResponse.axisPosition(of: frequency)
             )
         }
-    }
+    }()
 
     /// The datum and one marker either side of it.
-    public var responseRules: [ResponseCurve.Rule] {
-        [
-            ResponseCurve.Rule(value: 10, label: "+10"),
-            ResponseCurve.Rule(value: 0, label: "0", isEmphasised: true),
-            ResponseCurve.Rule(value: -10, label: "−10")
-        ]
-    }
+    public var responseRules: [ResponseCurve.Rule] { Self.cachedResponseRules }
+
+    private static let cachedResponseRules: [ResponseCurve.Rule] = [
+        ResponseCurve.Rule(value: 10, label: "+10"),
+        ResponseCurve.Rule(value: 0, label: "0", isEmphasised: true),
+        ResponseCurve.Rule(value: -10, label: "−10")
+    ]
 }

@@ -1,6 +1,52 @@
 import AppKit
 import SwiftUI
 
+/// Caches whether the system appearance is currently light, updated via
+/// `AppleInterfaceThemeChangedNotification` instead of querying
+/// `UserDefaults` on every `SystemTheme.chrome` access.
+private final class SystemAppearanceCache: @unchecked Sendable {
+    static let shared = SystemAppearanceCache()
+
+    private let lock = NSLock()
+    private var _isLight: Bool
+    private var observer: (any NSObjectProtocol)?
+
+    private init() {
+        _isLight = Self.readIsLight()
+        observer = nil
+        observer = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    deinit {
+        if let observer {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+    }
+
+    var isLight: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isLight
+    }
+
+    private func refresh() {
+        let value = Self.readIsLight()
+        lock.lock()
+        _isLight = value
+        lock.unlock()
+    }
+
+    private static func readIsLight() -> Bool {
+        UserDefaults.standard.string(forKey: "AppleInterfaceStyle") != "Dark"
+    }
+}
+
 /// Plain macOS.
 ///
 /// Standard materials, the user's accent colour, system fonts, and no
@@ -57,87 +103,85 @@ public struct SystemTheme: Theme {
     /// platform token rather than replaced by an invented one — it still
     /// tracks light and dark and any future change Apple makes, it is just
     /// nudged far enough to be readable.
-    private var readableSecondary: Color {
-        Self.nudged(NSColor.secondaryLabelColor, toward: NSColor.labelColor, by: 0.35)
-    }
+    private static let readableSecondary: Color = nudged(
+        NSColor.secondaryLabelColor, toward: NSColor.labelColor, by: 0.35
+    )
 
-    public var colors: ThemeColors {
-        ThemeColors(
-            windowBackground: Color(nsColor: .windowBackgroundColor),
-            panelBackground: Color(nsColor: .controlBackgroundColor),
-            // Continuous panels draw no edge, so this is only used by the
-            // separators between groups.
-            panelBorder: Color(nsColor: .separatorColor),
+    private static let cachedColors = ThemeColors(
+        windowBackground: Color(nsColor: .windowBackgroundColor),
+        panelBackground: Color(nsColor: .controlBackgroundColor),
+        // Continuous panels draw no edge, so this is only used by the
+        // separators between groups.
+        panelBorder: Color(nsColor: .separatorColor),
 
-            readoutBackground: Color(nsColor: .controlBackgroundColor),
-            readoutForeground: Color(nsColor: .labelColor),
-            readoutDim: Color(nsColor: .quaternaryLabelColor),
+        readoutBackground: Color(nsColor: .controlBackgroundColor),
+        readoutForeground: Color(nsColor: .labelColor),
+        readoutDim: Color(nsColor: .quaternaryLabelColor),
 
-            meterNominal: Color.accentColor,
-            meterHot: Color(nsColor: .systemRed),
-            // `.labelColor`, not `.secondaryLabelColor`. Both are
-            // translucent ink rather than opaque colour, and stacking one
-            // partial-opacity grey (this) over another (`controlTrack`,
-            // `.quaternaryLabelColor`) composited to two greys close enough
-            // to read as one — a peak marker had almost nothing to mark.
-            // `.labelColor` is the platform's own highest-contrast ink, which
-            // is what a peak flash should be regardless of channel.
-            meterHold: Color(nsColor: .labelColor),
+        meterNominal: Color.accentColor,
+        meterHot: Color(nsColor: .systemRed),
+        // `.labelColor`, not `.secondaryLabelColor`. Both are
+        // translucent ink rather than opaque colour, and stacking one
+        // partial-opacity grey (this) over another (`controlTrack`,
+        // `.quaternaryLabelColor`) composited to two greys close enough
+        // to read as one — a peak marker had almost nothing to mark.
+        // `.labelColor` is the platform's own highest-contrast ink, which
+        // is what a peak flash should be regardless of channel.
+        meterHold: Color(nsColor: .labelColor),
 
-            controlActive: Color.accentColor,
-            controlIdle: Color(nsColor: .secondaryLabelColor),
-            controlTrack: Color(nsColor: .quaternaryLabelColor),
+        controlActive: Color.accentColor,
+        controlIdle: Color(nsColor: .secondaryLabelColor),
+        controlTrack: Color(nsColor: .quaternaryLabelColor),
 
-            labelPrimary: Color(nsColor: .labelColor),
-            labelSecondary: readableSecondary,
+        labelPrimary: Color(nsColor: .labelColor),
+        labelSecondary: readableSecondary,
 
-            // No needle meter exists yet to draw with these; standard
-            // system semantics stand in until one does.
-            meterFace: Color(nsColor: .controlBackgroundColor),
-            // Same derivation as `labelSecondary`: scale markings are small
-            // type on a light face.
-            meterScale: readableSecondary,
-            meterNeedle: Color(nsColor: .labelColor),
-            // The platform red, darkened. `.systemRed` straight measures
-            // 3.6:1 against a light control surface as small scale
-            // markings — derived from the system colour rather than
-            // replaced by an invented one, so it still tracks the platform.
-            meterZoneWarning: Self.nudged(
-                NSColor.systemRed, toward: NSColor.black, by: 0.3
-            ),
+        // No needle meter exists yet to draw with these; standard
+        // system semantics stand in until one does.
+        meterFace: Color(nsColor: .controlBackgroundColor),
+        // Same derivation as `labelSecondary`: scale markings are small
+        // type on a light face.
+        meterScale: readableSecondary,
+        meterNeedle: Color(nsColor: .labelColor),
+        // The platform red, darkened. `.systemRed` straight measures
+        // 3.6:1 against a light control surface as small scale
+        // markings — derived from the system colour rather than
+        // replaced by an invented one, so it still tracks the platform.
+        meterZoneWarning: nudged(
+            NSColor.systemRed, toward: NSColor.black, by: 0.3
+        ),
 
-            // Unused while `displayStyle` is `.printed` — paired with a
-            // zero `displayGlowRadius` below rather than left unset.
-            displayGlow: Color.accentColor,
+        // Unused while `displayStyle` is `.printed` — paired with a
+        // zero `displayGlowRadius` below rather than left unset.
+        displayGlow: Color.accentColor,
 
-            // Aliased to the existing knob colours exactly.
-            // `.controlColor` is AppKit's own token for the face of a
-            // control. This was `.quaternaryLabelColor`, which is a
-            // translucent *ink* colour rather than a surface — it happened
-            // to render as pale grey, but it meant the knob's face and the
-            // indicator drawn on it were both nominally black.
-            knobFace: Color(nsColor: .controlColor),
-            knobIndicator: Color(nsColor: .labelColor),
-            knobArc: Color.accentColor,
-            knobRing: Color(nsColor: .separatorColor),
+        // Aliased to the existing knob colours exactly.
+        // `.controlColor` is AppKit's own token for the face of a
+        // control. This was `.quaternaryLabelColor`, which is a
+        // translucent *ink* colour rather than a surface — it happened
+        // to render as pale grey, but it meant the knob's face and the
+        // indicator drawn on it were both nominally black.
+        knobFace: Color(nsColor: .controlColor),
+        knobIndicator: Color(nsColor: .labelColor),
+        knobArc: Color.accentColor,
+        knobRing: Color(nsColor: .separatorColor),
 
-            // AppKit's own token for exactly this surface.
-            buttonFace: Color(nsColor: .controlColor),
+        // AppKit's own token for exactly this surface.
+        buttonFace: Color(nsColor: .controlColor),
 
-            // Unused while `panelRelief` is `.flat`. Semantic AppKit
-            // colours that already mean exactly this, and already adapt to
-            // light and dark on their own.
-            panelHighlight: Color(nsColor: .highlightColor),
-            panelShadow: Color(nsColor: .shadowColor),
+        // Unused while `panelRelief` is `.flat`. Semantic AppKit
+        // colours that already mean exactly this, and already adapt to
+        // light and dark on their own.
+        panelHighlight: Color(nsColor: .highlightColor),
+        panelShadow: Color(nsColor: .shadowColor),
 
-            // One true accent, so both aliases point at it rather than one
-            // being an arbitrary second colour with no reason behind it.
-            accentWarm: Color.accentColor,
-            accentCool: Color.accentColor
-        )
-    }
+        // One true accent, so both aliases point at it rather than one
+        // being an arbitrary second colour with no reason behind it.
+        accentWarm: Color.accentColor,
+        accentCool: Color.accentColor
+    )
 
-    public var typography: ThemeTypography {
+    private static let cachedTypography: ThemeTypography = {
         let display = Font.system(.title3, design: .monospaced)
         let label = Font.callout
         let brand = Font.headline
@@ -153,33 +197,31 @@ public struct SystemTheme: Theme {
             labelFace: label,
             brandFace: brand
         )
-    }
+    }()
 
-    public var metrics: ThemeMetrics {
-        ThemeMetrics(
-            panelPadding: 12,
-            panelSpacing: 12,
-            controlSpacing: 10,
-            tightSpacing: 6,
-            faderTrackWidth: 4,
-            faderHeight: 112,
-            faderCapHeight: 14,
-            meterHeight: 8,
-            meterWidth: 132,
-            knobDiameter: 44,
-            readoutMinWidth: 62,
-            graphHeight: 104,
-            traceWidth: 2,
-            chipMinWidth: 58,
-            windowTopInset: 28,
-            iconSize: 18,
-            appNameWidth: 120,
-            // No glow: `displayStyle` is `.printed`.
-            displayGlowRadius: 0
-        )
-    }
+    private static let cachedMetrics = ThemeMetrics(
+        panelPadding: 12,
+        panelSpacing: 12,
+        controlSpacing: 10,
+        tightSpacing: 6,
+        faderTrackWidth: 4,
+        faderHeight: 112,
+        faderCapHeight: 14,
+        meterHeight: 8,
+        meterWidth: 132,
+        knobDiameter: 44,
+        readoutMinWidth: 62,
+        graphHeight: 104,
+        traceWidth: 2,
+        chipMinWidth: 58,
+        windowTopInset: 28,
+        iconSize: 18,
+        appNameWidth: 120,
+        // No glow: `displayStyle` is `.printed`.
+        displayGlowRadius: 0
+    )
 
-    public var chrome: ThemeChrome {
+    private static func makeChrome(isLight: Bool) -> ThemeChrome {
         ThemeChrome(
             panelStyle: .continuous,
             displayStyle: .printed,
@@ -190,15 +232,7 @@ public struct SystemTheme: Theme {
             // this many of them on screen at once.
             borderWidth: 1,
             showsCentreDetent: false,
-            // The one theme that genuinely varies: it follows the system
-            // appearance rather than committing to one, which is the whole
-            // point of it existing — see the type's own doc comment.
-            //
-            // Read via the global default rather than
-            // `NSApplication.shared.effectiveAppearance`: the latter is
-            // main-actor-isolated, and `chrome` is read from contexts this
-            // protocol makes no isolation promise about.
-            isLight: UserDefaults.standard.string(forKey: "AppleInterfaceStyle") != "Dark",
+            isLight: isLight,
             knobStyle: .flush,
             buttonStyle: .flat,
             panelRelief: .flat,
@@ -207,24 +241,51 @@ public struct SystemTheme: Theme {
         )
     }
 
+    private static let lightChrome = makeChrome(isLight: true)
+    private static let darkChrome = makeChrome(isLight: false)
+
+    private static let cachedPanelMaterial: ThemeMaterial = .flat(cachedColors.panelBackground)
+    private static let cachedWindowMaterial: ThemeMaterial = .flat(cachedColors.windowBackground)
+    private static let cachedLighting: ThemeLighting = .standard
+    private static let cachedPanelBevel: ThemeBevel = .none
+    private static let cachedKnobBevel: ThemeBevel = .none
+    private static let cachedButtonBevel: ThemeBevel = .none
+    private static let cachedDisplayBevel: ThemeBevel = .none
+    private static let cachedKnobMaterial: ThemeMaterial = .flat(cachedColors.knobFace)
+    private static let cachedButtonMaterial: ThemeMaterial = .flat(cachedColors.buttonFace)
+    private static let cachedMeterFaceMaterial: ThemeMaterial = .flat(cachedColors.meterFace)
+    private static let cachedEngraving: ThemeEngraving = .silkscreen
+    private static let cachedHardware: ThemeHardware = .none
+
+    public var colors: ThemeColors { Self.cachedColors }
+    public var typography: ThemeTypography { Self.cachedTypography }
+    public var metrics: ThemeMetrics { Self.cachedMetrics }
+
+    public var chrome: ThemeChrome {
+        // The one theme that genuinely varies: it follows the system
+        // appearance rather than committing to one, which is the whole
+        // point of it existing — see the type's own doc comment.
+        SystemAppearanceCache.shared.isLight ? Self.lightChrome : Self.darkChrome
+    }
+
     // MARK: - Material layer
     //
     // Entirely flat and unlit, on purpose. This theme's whole job is to look
     // like the platform, and the platform does not simulate materials — a
     // bevel here would make it the odd one out rather than the neutral one.
 
-    public var panelMaterial: ThemeMaterial { .flat(colors.panelBackground) }
-    public var windowMaterial: ThemeMaterial { .flat(colors.windowBackground) }
-    public var lighting: ThemeLighting { .standard }
-    public var panelBevel: ThemeBevel { .none }
-    public var knobBevel: ThemeBevel { .none }
-    public var buttonBevel: ThemeBevel { .none }
-    public var displayBevel: ThemeBevel { .none }
-    public var knobMaterial: ThemeMaterial { .flat(colors.knobFace) }
-    public var buttonMaterial: ThemeMaterial { .flat(colors.buttonFace) }
-    public var meterFaceMaterial: ThemeMaterial { .flat(colors.meterFace) }
+    public var panelMaterial: ThemeMaterial { Self.cachedPanelMaterial }
+    public var windowMaterial: ThemeMaterial { Self.cachedWindowMaterial }
+    public var lighting: ThemeLighting { Self.cachedLighting }
+    public var panelBevel: ThemeBevel { Self.cachedPanelBevel }
+    public var knobBevel: ThemeBevel { Self.cachedKnobBevel }
+    public var buttonBevel: ThemeBevel { Self.cachedButtonBevel }
+    public var displayBevel: ThemeBevel { Self.cachedDisplayBevel }
+    public var knobMaterial: ThemeMaterial { Self.cachedKnobMaterial }
+    public var buttonMaterial: ThemeMaterial { Self.cachedButtonMaterial }
+    public var meterFaceMaterial: ThemeMaterial { Self.cachedMeterFaceMaterial }
     public var meterGlass: ThemeMaterial? { nil }
-    public var engraving: ThemeEngraving { .silkscreen }
-    public var hardware: ThemeHardware { .none }
+    public var engraving: ThemeEngraving { Self.cachedEngraving }
+    public var hardware: ThemeHardware { Self.cachedHardware }
 
 }

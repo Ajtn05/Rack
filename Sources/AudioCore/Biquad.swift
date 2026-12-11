@@ -262,6 +262,19 @@ public struct Biquad: Sendable {
         return output
     }
 
+    @inline(__always)
+    var hasResidualState: Bool { s1 != 0 || s2 != 0 }
+
+    /// The DF2T recurrence with identity coefficients shifts out the two
+    /// existing state values. Input no longer feeds the delay line.
+    @inline(__always)
+    mutating func drainIdentity(_ input: Float) -> Float {
+        let output = input + s1
+        s1 = s2
+        s2 = 0
+        return output
+    }
+
     /// Clear the delay line. Needed whenever the signal is discontinuous —
     /// a device change, a sample rate change — because the state left behind
     /// belongs to a stream that no longer exists.

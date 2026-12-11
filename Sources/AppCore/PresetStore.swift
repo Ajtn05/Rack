@@ -15,10 +15,12 @@ import os
 /// - A file that fails to decode is **moved aside, never overwritten**. Someone
 ///   hand-editing a preset will eventually produce invalid JSON, and losing
 ///   their work as a punishment for a missing comma is not acceptable.
-public final class PresetStore: @unchecked Sendable {
+public final class PresetStore: Sendable {
     public let directory: URL
 
     private static let log = Logger(subsystem: "dev.rack.Rack", category: "presets")
+
+    private static let ioQueue = DispatchQueue(label: "dev.rack.Rack.presets", qos: .utility)
 
     private static let presetsFile = "presets.json"
     private static let rulesFile = "rules.json"
@@ -45,7 +47,11 @@ public final class PresetStore: @unchecked Sendable {
     }
 
     public func save(presets: [Preset]) {
-        save(presets, to: Self.presetsFile)
+        Self.ioQueue.sync { write(presets, to: Self.presetsFile) }
+    }
+
+    public func saveAsync(presets: [Preset]) {
+        Self.ioQueue.async { self.write(presets, to: Self.presetsFile) }
     }
 
     // MARK: - Rules
@@ -55,7 +61,11 @@ public final class PresetStore: @unchecked Sendable {
     }
 
     public func save(rules: [AutoSwitchRule]) {
-        save(rules, to: Self.rulesFile)
+        Self.ioQueue.sync { write(rules, to: Self.rulesFile) }
+    }
+
+    public func saveAsync(rules: [AutoSwitchRule]) {
+        Self.ioQueue.async { self.write(rules, to: Self.rulesFile) }
     }
 
     // MARK: - Session state
@@ -185,12 +195,25 @@ public final class PresetStore: @unchecked Sendable {
     }
 
     public func save(state: SessionState) {
-        save(state, to: Self.stateFile)
+        Self.ioQueue.sync { write(state, to: Self.stateFile) }
+    }
+
+    public func saveAsync(state: SessionState) {
+        Self.ioQueue.async { self.write(state, to: Self.stateFile) }
+    }
+
+    /// Wait for all previously submitted saves to finish.
+    public func flush() {
+        Self.ioQueue.sync {}
     }
 
     // MARK: - Files
 
     private func load<T: Decodable>(_ type: T.Type, from name: String) -> T? {
+        Self.ioQueue.sync { read(type, from: name) }
+    }
+
+    private func read<T: Decodable>(_ type: T.Type, from name: String) -> T? {
         let url = directory.appending(path: name)
         guard let data = try? Data(contentsOf: url) else { return nil }
 
@@ -204,7 +227,7 @@ public final class PresetStore: @unchecked Sendable {
         }
     }
 
-    private func save<T: Encodable>(_ value: T, to name: String) {
+    private func write<T: Encodable>(_ value: T, to name: String) {
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true

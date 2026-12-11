@@ -3,9 +3,10 @@ import SwiftUI
 /// Renders a `ThemeMaterial`.
 ///
 /// Base colour, then a directional sheen where the material has one, then the
-/// procedural texture in `overlay` blend at a low amplitude. The whole thing
-/// is wrapped in `drawingGroup()`, so a panel rasterises once and is reused
-/// until its size or its theme changes — nothing here redraws per frame.
+/// procedural texture in `overlay` blend at a low amplitude. Textured materials
+/// are wrapped in `drawingGroup()`, so a panel rasterises once and is reused
+/// until its size or its theme changes — flat and glass materials skip the
+/// offscreen Metal surface altogether.
 ///
 /// Accessibility: when the system asks for reduced transparency, every
 /// material collapses to `baseColor`. The textures are centred on mid-grey so
@@ -23,17 +24,22 @@ public struct MaterialSurface: View {
     }
 
     public var body: some View {
-        ZStack {
+        let surface = ZStack {
             base
             if !reduceTransparency, material.isTextured {
                 sheen
                 texture
             }
         }
-        // One rasterisation per size, reused until something actually
-        // changes. Without this the texture recomposites on every unrelated
-        // redraw of the panel it sits under.
-        .drawingGroup()
+
+        if !reduceTransparency, material.textureRequest != nil {
+            // One rasterisation per size, reused until something actually
+            // changes. Without this the texture recomposites on every unrelated
+            // redraw of the panel it sits under.
+            surface.drawingGroup()
+        } else {
+            surface
+        }
     }
 
     /// The material's own colour, plus whatever gradient is part of the

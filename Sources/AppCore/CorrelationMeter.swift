@@ -50,6 +50,7 @@ public struct CorrelationMeter: Equatable, Sendable {
         let target = min(Self.ceiling, max(Self.floor, Double(rawCorrelation)))
         let alpha = 1 - exp(-elapsed / Self.timeConstant)
         value += (target - value) * alpha
+        if abs(target - value) < 1e-4 { value = target }
     }
 
     /// Back to center — on stop, so the needle does not sit deflected

@@ -16,6 +16,15 @@ import RackRealtime
 /// AUDIO.md. Several of them are the difference between working audio and
 /// silence, and none are guessable.
 final class TapSession {
+    /// Identity metadata captured when the session is built so `publish` and
+    /// `controlledApplicationIDs` resolve purely in memory without Core Audio IPCs.
+    struct ControlledProcessIdentity: Sendable {
+        let objectID: AudioObjectID
+        let bundleID: String?
+        let processID: pid_t
+        let stableID: String
+    }
+
     let tapObjectID: AudioObjectID
 
     /// Every tap, in aggregate tap-list order: slot 0 global, then one per
@@ -25,6 +34,13 @@ final class TapSession {
     /// The process objects that got their own tap, in stream order. Stream
     /// *i + 1* carries process `controlledProcesses[i]`.
     let controlledProcesses: [AudioObjectID]
+
+    /// Pre-resolved identities in stream order matching `controlledProcesses`.
+    let controlledProcessIdentities: [ControlledProcessIdentity]
+
+    /// Precomputed stable identifiers (`bundleID ?? "pid:\(processID)"`) for
+    /// processes that received their own tap.
+    let controlledApplicationIDs: Set<String>
 
     /// The bounded tap request, including processes whose tap creation failed.
     /// Comparing edits with the successful subset would rebuild on every fader
@@ -148,16 +164,25 @@ final class TapSession {
     ///   phase before this one used.
     static func create(
         controlling controlled: [AudioObjectID] = [],
+        processes: [AudioProcessInfo] = [],
+        outputDevice: AudioObjectID? = nil,
         micInputDevice: AudioObjectID? = nil
     ) throws -> TapSession {
-        try build(controlling: controlled, micInputDevice: micInputDevice)
+        try build(
+            controlling: controlled,
+            processes: processes,
+            outputDevice: outputDevice,
+            micInputDevice: micInputDevice
+        )
     }
 
     private static func build(
         controlling controlled: [AudioObjectID],
+        processes: [AudioProcessInfo],
+        outputDevice providedOutputDevice: AudioObjectID?,
         micInputDevice: AudioObjectID?
     ) throws -> TapSession {
-        let outputDevice = try AudioDevices.defaultOutputDevice()
+        let outputDevice = try providedOutputDevice ?? AudioDevices.defaultOutputDevice()
         let outputUID = try AudioDevices.uid(of: outputDevice)
         let outputName = try AudioDevices.name(of: outputDevice)
         let sampleRate = try AudioDevices.nominalSampleRate(of: outputDevice)
@@ -170,6 +195,9 @@ final class TapSession {
         // and that order is what the render path uses to match a stream to an
         // application. It must not be rearranged.
         let controlled = boundedProcesses(controlled, hasMicrophone: micUID != nil)
+        let processByID: [AudioObjectID: AudioProcessInfo] = controlled.isEmpty
+            ? [:]
+            : Dictionary(processes.map { ($0.objectID, $0) }, uniquingKeysWith: { first, _ in first })
 
         var tapObjectIDs: [AudioObjectID] = []
 
@@ -192,6 +220,7 @@ final class TapSession {
         // can hear.
         var appUUIDs: [UUID] = []
         var succeeded: [AudioObjectID] = []
+        var identities: [ControlledProcessIdentity] = []
         for process in controlled {
             let uuid = UUID()
             guard let tap = try? createAppTap(uuid: uuid, process: process) else {
@@ -200,6 +229,25 @@ final class TapSession {
             appUUIDs.append(uuid)
             tapObjectIDs.append(tap)
             succeeded.append(process)
+            if let info = processByID[process] ?? AudioProcesses.info(for: process) {
+                identities.append(
+                    ControlledProcessIdentity(
+                        objectID: process,
+                        bundleID: info.bundleID,
+                        processID: info.processID,
+                        stableID: info.bundleID ?? "pid:\(info.processID)"
+                    )
+                )
+            } else {
+                identities.append(
+                    ControlledProcessIdentity(
+                        objectID: process,
+                        bundleID: nil,
+                        processID: 0,
+                        stableID: "pid:0"
+                    )
+                )
+            }
         }
 
         let globalUUID = UUID()
@@ -227,6 +275,13 @@ final class TapSession {
             throw error
         }
 
+        // Playback-only sessions tolerate larger IO buffers, saving audio-thread
+        // wakeups without harming interactive latency. Mic monitoring keeps the
+        // device's default low-latency size.
+        if micInputDevice == nil {
+            configureBufferFrameSize(for: aggregateID, sampleRate: sampleRate)
+        }
+
         let tapObjectID = tapObjectIDs[0]
 
         do {
@@ -241,6 +296,7 @@ final class TapSession {
                 // difference is what the applications panel marks as
                 // global-only.
                 controlledProcesses: succeeded,
+                controlledProcessIdentities: identities,
                 requestedProcesses: controlled,
                 aggregateDeviceID: aggregateID,
                 outputDeviceID: outputDevice,
@@ -258,6 +314,7 @@ final class TapSession {
         allTapObjectIDs: [AudioObjectID],
         tapUUIDs: [UUID],
         controlledProcesses: [AudioObjectID],
+        controlledProcessIdentities: [ControlledProcessIdentity],
         requestedProcesses: [AudioObjectID],
         aggregateDeviceID: AudioDeviceID,
         outputDeviceID: AudioObjectID,
@@ -271,6 +328,8 @@ final class TapSession {
         self.allTapObjectIDs = allTapObjectIDs
         self.tapUUIDs = tapUUIDs
         self.controlledProcesses = controlledProcesses
+        self.controlledProcessIdentities = controlledProcessIdentities
+        self.controlledApplicationIDs = Set(controlledProcessIdentities.map(\.stableID))
         self.requestedProcesses = requestedProcesses
         self.aggregateDeviceID = aggregateDeviceID
         self.outputDeviceID = outputDeviceID
@@ -435,6 +494,51 @@ final class TapSession {
             )
         }
         return aggregateID
+    }
+
+    /// Best-effort sample-rate-scaled IO buffer frame size for playback-only
+    /// sessions, clamped to the aggregate's supported range.
+    private static func configureBufferFrameSize(
+        for aggregateDeviceID: AudioDeviceID,
+        sampleRate: Double
+    ) {
+        let target: Double
+        if sampleRate <= 50_000 {
+            target = 1024
+        } else if sampleRate <= 100_000 {
+            target = 2048
+        } else {
+            target = 4096
+        }
+
+        let clamped: Double
+        if let range: AudioValueRange = try? AudioProperty.read(
+            aggregateDeviceID,
+            AudioProperty.address(kAudioDevicePropertyBufferFrameSizeRange),
+            as: AudioValueRange.self,
+            context: "reading aggregate buffer frame size range"
+        ),
+            range.mMinimum.isFinite,
+            range.mMaximum.isFinite,
+            range.mMaximum > 0,
+            range.mMaximum >= range.mMinimum
+        {
+            clamped = min(max(target, range.mMinimum), range.mMaximum)
+        } else {
+            clamped = target
+        }
+
+        var frameSize = UInt32(clamped.rounded())
+        guard frameSize > 0 else { return }
+        var address = AudioProperty.address(kAudioDevicePropertyBufferFrameSize)
+        try? AudioObjectSetPropertyData(
+            aggregateDeviceID,
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<UInt32>.size),
+            &frameSize
+        ).orThrow("AudioObjectSetPropertyData", "setting aggregate buffer frame size")
     }
 
     // MARK: - Running
@@ -612,6 +716,7 @@ final class TapSession {
         guard hasMicStream || !controlledProcesses.isEmpty else { return [] }
 
         var gains: [Float] = []
+        gains.reserveCapacity((hasMicStream ? 1 : 0) + 1 + controlledProcessIdentities.count)
         if hasMicStream {
             gains.append(Float(micMonitor.gain))
         }
@@ -619,8 +724,10 @@ final class TapSession {
         // to the individual taps below, and the master fader is a later
         // stage of the chain entirely.
         gains.append(1)
-        for process in controlledProcesses {
-            gains.append(Float(appMix.gain(forProcessObject: process)))
+        for identity in controlledProcessIdentities {
+            gains.append(
+                Float(appMix.gain(forBundleID: identity.bundleID, processID: identity.processID))
+            )
         }
         return gains
     }

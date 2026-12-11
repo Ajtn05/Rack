@@ -68,6 +68,24 @@ public struct AppMix: Equatable, Sendable, Codable {
         return entries.first { $0.bundleID == nil && $0.processID == processID }
     }
 
+    /// In-memory gain lookup for a known bundle ID / PID pair, matching
+    /// `entry(forBundleID:processID:)` without querying Core Audio.
+    public func gain(forBundleID bundleID: String?, processID: pid_t) -> Double {
+        entry(forBundleID: bundleID, processID: processID)?.gain ?? 1
+    }
+
+    /// Whether a change from `other` alters the ordered set of controlled
+    /// process identities (`(bundleID, processID)`), ignoring volume and mute.
+    public func needsRebuild(comparedTo other: AppMix) -> Bool {
+        guard entries.count == other.entries.count else { return true }
+        for (lhs, rhs) in zip(entries, other.entries) {
+            if lhs.bundleID != rhs.bundleID || lhs.processID != rhs.processID {
+                return true
+            }
+        }
+        return false
+    }
+
     /// The gain for a live Core Audio process object.
     ///
     /// Resolves the object back to its bundle ID so that a setting made before
@@ -75,7 +93,7 @@ public struct AppMix: Equatable, Sendable, Codable {
     /// app nobody has touched should sound exactly as it would without Rack.
     public func gain(forProcessObject objectID: AudioObjectID) -> Double {
         guard let info = AudioProcesses.info(for: objectID) else { return 1 }
-        return entry(forBundleID: info.bundleID, processID: info.processID)?.gain ?? 1
+        return gain(forBundleID: info.bundleID, processID: info.processID)
     }
 
     /// The process objects that need their own tap: everything with an entry

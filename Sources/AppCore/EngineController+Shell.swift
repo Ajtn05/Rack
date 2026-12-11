@@ -28,18 +28,17 @@ extension EngineController {
     /// out a closure over `self`, and because the App target may want the
     /// object graph built before anything system-wide starts firing into it.
     public func startShell() {
-        // Here rather than in `init`, which runs before `NSApplication` is
-        // created — asking a nil application for its activation policy is a
-        // crash on launch, and was one.
-        applyActivationPolicy()
+        // Apply the launch policy after AppKit has created the application.
+        if !isShellStarted {
+            isShellStarted = true
+            applyActivationPolicy()
+        }
         hotKeys.start { [weak self] action in
             guard let self else { return }
             switch action {
             case .toggleBypass: self.isBypassed.toggle()
             case .togglePower: self.toggle()
-            case .showWindow:
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                self.showWindow?()
+            case .showWindow: self.showWindow?()
             }
         }
     }

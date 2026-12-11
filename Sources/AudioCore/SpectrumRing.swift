@@ -14,8 +14,9 @@ import RackRealtime
 /// simply laps the reader and the reader notices.
 ///
 /// The reader checks both completed and announced writes. Payloads are atomic,
-/// so a writer lapping the copy cannot cause a data race, and a payload acquire
-/// that observes an overwrite also observes the range announced before it.
+/// so a writer lapping the copy cannot cause a data race. If a payload load observes an overwrite,
+/// the fences around the payload stores and loads make its announcement
+/// visible to the final range check.
 /// A window overlapping that range is discarded and the next tick tries again.
 struct SpectrumRingBuffer {
     /// Total samples ever written. Monotonic; the position in the ring is this
@@ -62,21 +63,22 @@ func rackSpectrumPush(
     // Only this thread writes the cursor, so a relaxed load of our own value is
     // enough; the release below is what the reader synchronises against.
     var position = rack_u64_load(&ring.pointee.written)
-    rack_u64_store_release(&ring.pointee.writing, position &+ UInt64(frameCount))
+    rack_u64_store(&ring.pointee.writing, position &+ UInt64(frameCount))
+    rack_fence_release()
 
     if channels >= 2 {
         var frame = 0
         while frame < frameCount {
             let index = frame * channels
             let mono = (source[index] + source[index + 1]) * 0.5
-            rack_u32_store_release(storage + Int(position & mask), mono.bitPattern)
+            rack_u32_store(storage + Int(position & mask), mono.bitPattern)
             position &+= 1
             frame += 1
         }
     } else {
         var frame = 0
         while frame < frameCount {
-            rack_u32_store_release(storage + Int(position & mask), source[frame].bitPattern)
+            rack_u32_store(storage + Int(position & mask), source[frame].bitPattern)
             position &+= 1
             frame += 1
         }
@@ -86,6 +88,13 @@ func rackSpectrumPush(
 }
 
 // MARK: - The owning side
+
+enum SpectrumSnapshotResult: Sendable {
+    case unavailable
+    case unchanged
+    case silent(written: UInt64)
+    case signal(written: UInt64)
+}
 
 /// Allocates the ring and reads snapshots out of it. Not realtime.
 final class SpectrumRing: @unchecked Sendable {
@@ -142,25 +151,48 @@ final class SpectrumRing: @unchecked Sendable {
     ///   lapped the copy — in which case `destination` holds a torn window and
     ///   must not be used.
     func snapshot(into destination: UnsafeMutablePointer<Float>, count: Int) -> Bool {
-        guard count > 0, count <= capacity else { return false }
+        switch snapshot(into: destination, count: count, after: nil) {
+        case .silent, .signal: return true
+        case .unavailable, .unchanged: return false
+        }
+    }
+
+    func snapshot(
+        into destination: UnsafeMutablePointer<Float>,
+        count: Int,
+        after lastWritten: UInt64
+    ) -> SpectrumSnapshotResult {
+        snapshot(into: destination, count: count, after: Optional(lastWritten))
+    }
+
+    private func snapshot(
+        into destination: UnsafeMutablePointer<Float>,
+        count: Int,
+        after lastWritten: UInt64?
+    ) -> SpectrumSnapshotResult {
+        guard count > 0, count <= capacity else { return .unavailable }
 
         let before = rack_u64_load_acquire(&header.pointee.written)
-        guard before >= UInt64(count) else { return false }
+        if before == lastWritten { return .unchanged }
+        guard before >= UInt64(count) else { return .unavailable }
 
         let start = before &- UInt64(count)
-        guard rack_u64_load_acquire(&header.pointee.writing) &- start <= UInt64(capacity) else {
-            return false
+        guard rack_u64_load(&header.pointee.writing) &- start <= UInt64(capacity) else {
+            return .unavailable
         }
         let mask = UInt64(capacity - 1)
+        var combinedBits: UInt32 = 0
         for offset in 0..<count {
-            destination[offset] = Float(bitPattern: rack_u32_load_acquire(
-                storage + Int((start &+ UInt64(offset)) & mask)
-            ))
+            let bits = rack_u32_load(storage + Int((start &+ UInt64(offset)) & mask))
+            destination[offset] = Float(bitPattern: bits)
+            combinedBits |= bits
         }
 
         // Include writes still in progress: the completed cursor may not yet
         // have advanced even though the writer has overwritten our window.
-        let after = rack_u64_load_acquire(&header.pointee.writing)
-        return after &- start <= UInt64(capacity)
+        rack_fence_acquire()
+        let after = rack_u64_load(&header.pointee.writing)
+        guard after &- start <= UInt64(capacity) else { return .unavailable }
+        return combinedBits & 0x7FFF_FFFF == 0 ? .silent(written: before) : .signal(written: before)
     }
 }

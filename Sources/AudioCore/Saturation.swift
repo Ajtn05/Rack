@@ -38,6 +38,7 @@ struct SaturationCoefficients {
         mix: Double,
         isEnabled: Bool
     ) -> SaturationCoefficients {
+        guard isEnabled, mix > 0 else { return SaturationCoefficients() }
         var coefficients = SaturationCoefficients()
         let drive = min(
             max(driveDecibels, Saturation.driveRangeDecibels.lowerBound),
@@ -46,9 +47,7 @@ struct SaturationCoefficients {
         let driveGain = pow(10, drive / 20)
         coefficients.driveGain = Float(driveGain)
         coefficients.makeupGain = Float(1 / tanh(driveGain))
-        coefficients.mixWet = isEnabled
-            ? Float(min(max(mix, Saturation.mixRange.lowerBound), Saturation.mixRange.upperBound))
-            : 0
+        coefficients.mixWet = Float(min(mix, Saturation.mixRange.upperBound))
         return coefficients
     }
 }

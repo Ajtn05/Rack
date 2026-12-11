@@ -116,7 +116,9 @@ public struct VUMeter: Equatable, Sendable {
         let input = max(0, Double(linearAverage)) * Self.sineCalibration
         let alpha = 1 - exp(-elapsed / Self.timeConstant)
         stage1 += (input - stage1) * alpha
+        if stage1 < 1e-5 { stage1 = 0 }
         stage2 += (stage1 - stage2) * alpha
+        if stage2 < 1e-5 { stage2 = 0 }
     }
 
     /// Drop back to silence — on stop, so the needle does not sit deflected

@@ -54,7 +54,7 @@ public final class HotKeyMonitor {
 
     /// `'RACK'` as a four-character code — the signature half of every hotkey
     /// id we register, so ours are distinguishable from any other app's.
-    private static let signature: OSType = 0x5241_434B
+    private static let signature: OSType = 1_380_008_779
 
     /// What to run when a shortcut fires. Static because the Carbon callback
     /// below is a C function pointer and cannot capture context — the id that

@@ -89,6 +89,10 @@ struct CrossfadeEngine<Voice: CrossfadeVoice> {
         crossfadeGain = 1
     }
 
+    var targetPresetIndex: Int32 {
+        targetIsA ? voiceA.currentPresetIndex : voiceB.currentPresetIndex
+    }
+
     /// Realtime. Returns the wet signal only — dry/wet mixing is the
     /// caller's job, the same separation `DSPBlock` keeps between filtering
     /// and gain.
@@ -99,7 +103,6 @@ struct CrossfadeEngine<Voice: CrossfadeVoice> {
         coefficients: Voice.Coefficients,
         crossfadeCoefficient: Float
     ) -> (Float, Float) {
-        let targetPresetIndex = targetIsA ? voiceA.currentPresetIndex : voiceB.currentPresetIndex
         let otherWeight = 1 - crossfadeGain
 
         // A switch is only ever actioned once the voice it would repurpose
@@ -183,23 +186,29 @@ func rackProcessSend<Voice: CrossfadeVoice>(
         send.isActive = true
     }
 
-    let crossfadeCoefficient = send.crossfadeCoefficient
-
-    @inline(__always)
-    func mix(left: inout Float, right: inout Float) {
-        send.wetGain = rackSmooth(send.wetGain, toward: coefficients.wetGain, coefficient: smoothing)
-        send.dryGain = rackSmooth(send.dryGain, toward: coefficients.dryGain, coefficient: smoothing)
-        let (wetLeft, wetRight) = engine.process(
-            inputLeft: left, inputRight: right,
-            coefficients: coefficients, crossfadeCoefficient: crossfadeCoefficient
-        )
-        let wet = send.wetGain
-        let dry = send.dryGain
-        left = left * dry + wetLeft * wet
-        right = right * dry + wetRight * wet
+    let wet = coefficients.wetGain
+    let dry = coefficients.dryGain
+    if engine.crossfadeGain == 1, engine.targetPresetIndex == coefficients.presetIndex {
+        // The target stays the same throughout this buffer. Select its voice
+        // once, and process it directly at full weight.
+        if engine.targetIsA {
+            rackMixSend(send: &send, wet: wet, dry: dry, smoothing: smoothing, buffers: buffers) {
+                engine.voiceA.process(inputLeft: $0, inputRight: $1)
+            }
+        } else {
+            rackMixSend(send: &send, wet: wet, dry: dry, smoothing: smoothing, buffers: buffers) {
+                engine.voiceB.process(inputLeft: $0, inputRight: $1)
+            }
+        }
+    } else {
+        let crossfadeCoefficient = send.crossfadeCoefficient
+        rackMixSend(send: &send, wet: wet, dry: dry, smoothing: smoothing, buffers: buffers) {
+            engine.process(
+                inputLeft: $0, inputRight: $1,
+                coefficients: coefficients, crossfadeCoefficient: crossfadeCoefficient
+            )
+        }
     }
-
-    rackWalkStereoPairs(buffers: buffers, mix)
 
     // Faded out: go idle so later buffers skip the network entirely. The wet
     // mix has reached silence and the dry has returned to unity — what is
@@ -208,5 +217,32 @@ func rackProcessSend<Voice: CrossfadeVoice>(
        send.wetGain <= Voice.crossfadeSilenceThreshold,
        send.dryGain >= 1 - Voice.crossfadeSilenceThreshold {
         send.isActive = false
+    }
+}
+
+@inline(__always)
+private func rackMixSend(
+    send: inout WetDrySendState,
+    wet: Float,
+    dry: Float,
+    smoothing: Float,
+    buffers: UnsafeMutableAudioBufferListPointer,
+    _ process: (Float, Float) -> (Float, Float)
+) {
+    if send.wetGain == wet, send.dryGain == dry {
+        rackWalkStereoPairs(buffers: buffers) { left, right in
+            let (wetLeft, wetRight) = process(left, right)
+            left = left * dry + wetLeft * wet
+            right = right * dry + wetRight * wet
+        }
+        return
+    }
+
+    rackWalkStereoPairs(buffers: buffers) { left, right in
+        send.wetGain = rackSmooth(send.wetGain, toward: wet, coefficient: smoothing)
+        send.dryGain = rackSmooth(send.dryGain, toward: dry, coefficient: smoothing)
+        let (wetLeft, wetRight) = process(left, right)
+        left = left * send.dryGain + wetLeft * send.wetGain
+        right = right * send.dryGain + wetRight * send.wetGain
     }
 }

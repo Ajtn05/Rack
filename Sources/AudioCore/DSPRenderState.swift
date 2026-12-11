@@ -65,6 +65,8 @@ struct DSPRenderState {
         /// Fourteen sections, matching `DSPBlock.SectionStorage`. First field,
         /// for the same pointer-aliasing reason.
         var sections: SectionStorage = ChannelFilters.emptySections
+        var installedDesignGeneration: UInt64 = 0
+        var drainingSections: UInt16 = 0
 
         typealias SectionStorage = (
             Biquad, Biquad, Biquad, Biquad, Biquad, Biquad,
@@ -79,6 +81,7 @@ struct DSPRenderState {
         )
 
         mutating func reset() {
+            drainingSections = 0
             withUnsafeMutablePointer(to: &self) { pointer in
                 let filters = pointer.filtersBuffer
                 for index in 0..<DSPChain.sectionCount {
@@ -119,7 +122,113 @@ extension UnsafeMutablePointer<DSPRenderState.ChannelFilters> {
 /// One-pole gain ramp: move `current` a fraction of the way toward `target`.
 @inline(__always)
 func rackSmooth(_ current: Float, toward target: Float, coefficient: Float) -> Float {
-    current + (target - current) * coefficient
+    let distance = target - current
+    if abs(distance) <= 1e-6 { return target }
+    let next = current + distance * coefficient
+    if next != current || coefficient <= 0 { return next }
+
+    // When a positive step rounds away, move by one representable value
+    // toward the target. This preserves a gradual release at slow rates.
+    return distance > 0 ? current.nextUp : current.nextDown
+}
+
+/// Run the published cascade and its gain ramp. Only install a new design
+/// when its generation changes, keeping the previous DF2T state in place.
+@inline(__always)
+func rackProcessChannel(
+    samples: UnsafeMutablePointer<Float>,
+    frameCount: Int,
+    stride: Int,
+    channel: UnsafeMutablePointer<DSPRenderState.ChannelFilters>,
+    block: UnsafeMutablePointer<DSPBlock>,
+    gain: inout Float,
+    targetGain: Float,
+    smoothing: Float
+) {
+    let filters = channel.filtersBuffer
+    var draining = channel.pointee.drainingSections
+    if channel.pointee.installedDesignGeneration != block.pointee.designGeneration {
+        let coefficients = block.sectionsBuffer
+        draining = 0
+        for index in 0..<DSPChain.sectionCount {
+            filters[index].coefficients = coefficients[index]
+            if coefficients[index] == .identity, filters[index].hasResidualState {
+                draining |= UInt16(1) << index
+            }
+        }
+        channel.pointee.installedDesignGeneration = block.pointee.designGeneration
+        channel.pointee.drainingSections = draining
+    }
+
+    let activeCount = Int(block.pointee.activeSectionCount)
+    if activeCount == 0, draining == 0 {
+        if gain == targetGain {
+            guard gain != 1 else { return }
+            for frame in 0..<frameCount { samples[frame * stride] *= gain }
+        } else {
+            for frame in 0..<frameCount {
+                gain = rackSmooth(gain, toward: targetGain, coefficient: smoothing)
+                samples[frame * stride] *= gain
+            }
+        }
+        return
+    }
+
+    let active = block.activeSectionIndicesBuffer
+    var frame = 0
+    if draining != 0 {
+        var activeMask: UInt16 = 0
+        for index in 0..<activeCount { activeMask |= UInt16(1) << Int(active[index]) }
+
+        // Keep the original cascade order while an identity section shifts
+        // out its two state values. The mask bounds this path to two frames.
+        while frame < frameCount, draining != 0 {
+            let offset = frame * stride
+            var sample = samples[offset]
+            var pending = activeMask | draining
+            while pending != 0 {
+                let index = pending.trailingZeroBitCount
+                let bit = UInt16(1) << index
+                if draining & bit != 0 {
+                    sample = filters[index].drainIdentity(sample)
+                    if !filters[index].hasResidualState {
+                        filters[index].reset()
+                        draining &= ~bit
+                    }
+                } else {
+                    sample = filters[index].process(sample)
+                }
+                pending &= pending &- 1
+            }
+            gain = rackSmooth(gain, toward: targetGain, coefficient: smoothing)
+            samples[offset] = sample * gain
+            frame += 1
+        }
+        channel.pointee.drainingSections = draining
+    }
+
+    @inline(__always)
+    func processActive(_ sample: Float) -> Float {
+        var sample = sample
+        for index in 0..<activeCount { sample = filters[Int(active[index])].process(sample) }
+        return sample
+    }
+
+    if gain == targetGain {
+        if activeCount == 0, gain == 1 { return }
+        while frame < frameCount {
+            let offset = frame * stride
+            samples[offset] = processActive(samples[offset]) * gain
+            frame += 1
+        }
+    } else {
+        while frame < frameCount {
+            let offset = frame * stride
+            gain = rackSmooth(gain, toward: targetGain, coefficient: smoothing)
+            samples[offset] = processActive(samples[offset]) * gain
+            frame += 1
+        }
+    }
 }
 
 /// Run one channel's samples through the chain, in place.

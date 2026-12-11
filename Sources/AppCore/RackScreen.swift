@@ -1,3 +1,4 @@
+import AppKit
 import DesignSystem
 import SwiftUI
 
@@ -79,9 +80,14 @@ public struct RackScreen: View {
         // keeps it clear of the traffic lights. What changes is that the
         // cheeks and the window colour now reach the frame's true edges.
         .ignoresSafeArea()
-        .theme(engine.theme)
         .background(measurementLayer)
         .background(analyzerHeaderMeasurementLayer)
+        .theme(engine.theme)
+        .background {
+            RackWindowObserver(engine: engine)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     /// A second, invisible copy of the amplifier's own content, laid out at
@@ -108,7 +114,9 @@ public struct RackScreen: View {
     /// `analyzerHeaderMeasurementLayer` for the narrower measurement that
     /// avoids that.
     private var measurementLayer: some View {
-        AmplifierPanel(engine: engine)
+        // Use the same controls, labels and character counts with fixed values.
+        AmplifierPanel()
+            .environment(\.rackReduceTransparency, true)
             .fixedSize(horizontal: true, vertical: false)
             .hidden()
             .allowsHitTesting(false)
@@ -143,6 +151,7 @@ public struct RackScreen: View {
         } content: {
             Color.clear.frame(width: 0, height: 0)
         }
+        .environment(\.rackReduceTransparency, true)
         .fixedSize(horizontal: true, vertical: false)
         .hidden()
         .allowsHitTesting(false)
@@ -477,6 +486,130 @@ public struct RackScreen: View {
             // One theme swatch — restated from `ThemePicker`, whose grid
             // already reflows on its own and never asks for less than this.
             return metrics.appNameWidth * 0.78
+        }
+    }
+}
+
+
+/// Observes the actual Rack window, independently of SwiftUI's scene phase.
+private struct RackWindowObserver: NSViewRepresentable {
+    let engine: EngineController
+
+    func makeNSView(context: Context) -> WindowView {
+        WindowView(engine: engine)
+    }
+
+    func updateNSView(_ view: WindowView, context: Context) {}
+
+    static func dismantleNSView(_ view: WindowView, coordinator: ()) {
+        view.observeWindow(nil)
+    }
+
+    final class WindowView: NSView {
+        private let windowNotifications: [Notification.Name] = [
+            NSWindow.willCloseNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification
+        ]
+
+        private weak var engine: EngineController?
+        private weak var observedWindow: NSWindow?
+        private var isClosing = false
+        private var screensAreSleeping = false
+        private var visibilityUpdatePending = false
+        private var reportedVisible = false
+
+        init(engine: EngineController) {
+            self.engine = engine
+            super.init(frame: .zero)
+
+            let applicationCenter = NotificationCenter.default
+            for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+                applicationCenter.addObserver(
+                    self, selector: #selector(visibilityDidChange), name: name, object: NSApp
+                )
+            }
+            let workspaceCenter = NSWorkspace.shared.notificationCenter
+            for name in [NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification] {
+                workspaceCenter.addObserver(
+                    self, selector: #selector(screenVisibilityDidChange), name: name, object: nil
+                )
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observeWindow(window)
+        }
+
+        func observeWindow(_ window: NSWindow?) {
+            guard observedWindow !== window else {
+                scheduleVisibilityUpdate()
+                return
+            }
+            let center = NotificationCenter.default
+            if let previous = observedWindow {
+                for name in windowNotifications {
+                    center.removeObserver(self, name: name, object: previous)
+                }
+            }
+            observedWindow = window
+            isClosing = false
+            if let window {
+                for name in windowNotifications {
+                    center.addObserver(
+                        self, selector: #selector(visibilityDidChange), name: name, object: window
+                    )
+                }
+            }
+            scheduleVisibilityUpdate()
+        }
+
+        @objc private func visibilityDidChange(_ notification: Notification) {
+            switch notification.name {
+            case NSWindow.willCloseNotification:
+                isClosing = true
+            case NSWindow.didBecomeKeyNotification:
+                isClosing = false
+            default:
+                break
+            }
+            scheduleVisibilityUpdate()
+        }
+
+        @objc private func screenVisibilityDidChange(_ notification: Notification) {
+            let sleeping = notification.name == NSWorkspace.screensDidSleepNotification
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.screensAreSleeping = sleeping
+                self.scheduleVisibilityUpdate()
+            }
+        }
+
+        private func scheduleVisibilityUpdate() {
+            guard !visibilityUpdatePending else { return }
+            visibilityUpdatePending = true
+            // Attachments can arrive during a SwiftUI update. Publish after
+            // that pass and read the final visibility if notifications coalesce.
+            Task { @MainActor in
+                visibilityUpdatePending = false
+                let visible: Bool
+                if let window = observedWindow {
+                    visible = window.isVisible && !window.isMiniaturized && !isClosing
+                        && window.occlusionState.contains(.visible)
+                        && !NSApp.isHidden && !screensAreSleeping
+                } else {
+                    visible = false
+                }
+                guard visible != reportedVisible else { return }
+                reportedVisible = visible
+                engine?.setWindowVisible(visible)
+            }
         }
     }
 }

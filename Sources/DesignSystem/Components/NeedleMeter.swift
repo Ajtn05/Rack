@@ -94,30 +94,33 @@ public struct NeedleMeter: View {
 
     /// The needle sweeps this many degrees, centred on vertical. A real VU
     /// movement travels about 90°; much more reads as a speedometer.
-    private static let sweepDegrees: Double = 84
+    fileprivate static let sweepDegrees: Double = 84
+
+    fileprivate static func angleFor(_ value: Double) -> Double {
+        let clamped = min(max(value, 0), 1)
+        return -sweepDegrees / 2 + clamped * sweepDegrees
+    }
 
     public var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            // The pivot sits below the face's bottom edge, which is what puts
-            // the needle's arc across the top of the scale the way a real
-            // movement does.
-            let pivot = CGPoint(x: size.width / 2, y: size.height * 1.06)
-            let needleLength = size.height * 0.86
 
             ZStack {
-                MaterialSurface(theme.meterFaceMaterial)
+                NeedleFaceView(
+                    size: size,
+                    marks: marks,
+                    warningThreshold: warningThreshold,
+                    caption: caption,
+                    isDimmed: isDimmed,
+                    themeID: theme.id,
+                    isLight: theme.chrome.isLight,
+                    reduceTransparency: reduceTransparency
+                )
+                .equatable()
 
-                scale(in: size, pivot: pivot, radius: needleLength)
-
-                if let caption {
-                    Text(caption)
-                        .font(theme.typography.caption)
-                        .foregroundStyle(isDimmed ? theme.colors.controlIdle : theme.colors.meterScale)
-                        .position(x: size.width / 2, y: size.height * 0.62)
+                Canvas(opaque: false) { context, canvasSize in
+                    drawNeedle(in: context, size: canvasSize)
                 }
-
-                needle(pivot: pivot, length: needleLength)
 
                 if let glass = theme.meterGlass, !reduceTransparency {
                     MaterialSurface(glass)
@@ -138,120 +141,200 @@ public struct NeedleMeter: View {
         .animation(nil, value: position)
     }
 
-    // MARK: - Face
-
-    /// Ticks and legends, printed on the card.
-    private func scale(in size: CGSize, pivot: CGPoint, radius: CGFloat) -> some View {
-        ForEach(marks.indices, id: \.self) { index in
-            let mark = marks[index]
-            let angle = angleFor(mark.position)
-            let isWarning = mark.position >= warningThreshold
-            let ink =
-                isDimmed
-                ? theme.colors.controlIdle
-                : (isWarning ? theme.colors.meterZoneWarning : theme.colors.meterScale)
-            let tickLength = size.height * (mark.isMajor ? 0.12 : 0.07)
-
-            // Ticks are drawn along the needle's own arc, so they line up with
-            // where it actually points rather than with a straight ruler.
-            Capsule()
-                .fill(ink)
-                .frame(width: max(size.width * 0.006, 1), height: tickLength)
-                .offset(y: -(radius - tickLength / 2))
-                .rotationEffect(.degrees(angle))
-                .position(x: pivot.x, y: pivot.y)
-
-            if let label = mark.label {
-                // Placed by direct trigonometry rather than
-                // `.offset(...).rotationEffect(angle)` the way the tick
-                // above is: a `rotationEffect(angle)` immediately followed
-                // by `rotationEffect(-angle, anchor: .center)` — meant to
-                // sweep the label to its angle and then counter-rotate only
-                // the glyphs upright — composes to the identity rotation
-                // instead, since both share the same anchor. Every label
-                // ended up rendered at the same un-rotated point straight
-                // above the pivot, stacked on top of each other into one
-                // illegible blob. Computing the swept point directly and
-                // never rotating the text at all gets the same "upright
-                // legend, positioned along the arc" result without the
-                // cancellation.
-                let labelRadius = radius - tickLength - size.height * 0.10
-                let radians = angle * .pi / 180
-                let labelPoint = CGPoint(
-                    x: pivot.x + labelRadius * sin(radians),
-                    y: pivot.y - labelRadius * cos(radians)
-                )
-                Text(label)
-                    .font(theme.typography.caption)
-                    .foregroundStyle(ink)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .position(labelPoint)
-            }
-        }
-    }
-
     // MARK: - Needle
 
-    private func needle(pivot: CGPoint, length: CGFloat) -> some View {
-        let angle = angleFor(position)
-        let lighting = theme.lighting
-        // The needle floats a millimetre or so above the card. That height is
-        // what the shadow's offset and blur both come from, so the shadow
-        // agrees with every other lit thing in the window.
-        let float = length * 0.035
-        let offset = lighting.shadowOffset(forHeight: float)
+    private func drawNeedle(in context: GraphicsContext, size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
 
-        return ZStack {
-            // The cast shadow, drawn as its own rotated copy rather than as a
-            // `.shadow` modifier — a modifier would blur the needle's own
-            // colour and could not be offset independently of it.
-            if !reduceTransparency {
-                needleShape(length: length)
-                    .fill(theme.colors.panelShadow.opacity(lighting.shadowStrength))
-                    .blur(radius: lighting.shadowRadius(forHeight: float) * 0.5)
-                    .rotationEffect(.degrees(angle), anchor: .bottom)
-                    .offset(x: offset.width, y: offset.height)
+        // The pivot sits below the face's bottom edge, which is what puts
+        // the needle's arc across the top of the scale the way a real
+        // movement does.
+        let pivot = CGPoint(x: size.width / 2, y: size.height * 1.06)
+        let length = size.height * 0.86
+        let radians = Self.angleFor(position) * .pi / 180
+
+        // Tapered: wide at the pivot, fine at the tip, the way a balanced
+        // pointer is made.
+        let baseWidth = length * 0.06
+        let tipWidth = baseWidth * 0.28
+
+        var baseNeedle = Path()
+        baseNeedle.move(to: CGPoint(x: -tipWidth / 2, y: -length))
+        baseNeedle.addLine(to: CGPoint(x: tipWidth / 2, y: -length))
+        baseNeedle.addLine(to: CGPoint(x: baseWidth / 2, y: 0))
+        baseNeedle.addLine(to: CGPoint(x: -baseWidth / 2, y: 0))
+        baseNeedle.closeSubpath()
+
+        if !reduceTransparency {
+            let lighting = theme.lighting
+            let strength = lighting.shadowStrength
+            if strength > 0 {
+                // The needle floats a millimetre or so above the card. That
+                // height is what the shadow's offset and spread come from, so
+                // the shadow agrees with every other lit thing in the window.
+                let float = length * 0.035
+                let offset = lighting.shadowOffset(forHeight: float)
+                let spread = max(lighting.shadowRadius(forHeight: float) * 0.5, 0.5)
+                let shadowTransform = CGAffineTransform(
+                    translationX: pivot.x + offset.width,
+                    y: pivot.y + offset.height
+                ).rotated(by: radians)
+                let shadowPath = baseNeedle.applying(shadowTransform)
+                let shadowColor = theme.colors.panelShadow
+
+                // Layered translucent strokes + core fill approximate a soft
+                // cast shadow in Canvas without a live Gaussian blur pass.
+                context.stroke(
+                    shadowPath,
+                    with: .color(shadowColor.opacity(strength * 0.18)),
+                    style: StrokeStyle(lineWidth: spread * 2.0, lineCap: .round, lineJoin: .round)
+                )
+                context.stroke(
+                    shadowPath,
+                    with: .color(shadowColor.opacity(strength * 0.30)),
+                    style: StrokeStyle(lineWidth: spread, lineCap: .round, lineJoin: .round)
+                )
+                context.fill(shadowPath, with: .color(shadowColor.opacity(strength * 0.52)))
             }
-
-            needleShape(length: length)
-                .fill(isDimmed ? theme.colors.controlIdle : theme.colors.meterNeedle)
-                .rotationEffect(.degrees(angle), anchor: .bottom)
         }
-        .frame(width: length * 0.06, height: length)
-        .position(x: pivot.x, y: pivot.y - length / 2)
-        .overlay(
-            // The hub the needle is pinned through.
-            Circle()
-                .fill(isDimmed ? theme.colors.controlIdle : theme.colors.meterNeedle)
-                .frame(width: length * 0.10, height: length * 0.10)
-                .position(x: pivot.x, y: pivot.y)
+
+        let needleColor = isDimmed ? theme.colors.controlIdle : theme.colors.meterNeedle
+        let needleTransform = CGAffineTransform(translationX: pivot.x, y: pivot.y)
+            .rotated(by: radians)
+        context.fill(baseNeedle.applying(needleTransform), with: .color(needleColor))
+
+        // The hub the needle is pinned through.
+        let hubDiameter = length * 0.10
+        let hubRect = CGRect(
+            x: pivot.x - hubDiameter / 2,
+            y: pivot.y - hubDiameter / 2,
+            width: hubDiameter,
+            height: hubDiameter
         )
-    }
-
-    /// Tapered: wide at the pivot, fine at the tip, the way a balanced
-    /// pointer is made.
-    private func needleShape(length: CGFloat) -> some Shape {
-        NeedleShape()
-    }
-
-    private func angleFor(_ value: Double) -> Double {
-        let clamped = min(max(value, 0), 1)
-        return -Self.sweepDegrees / 2 + clamped * Self.sweepDegrees
+        context.fill(Path(ellipseIn: hubRect), with: .color(needleColor))
     }
 }
 
-/// A pointer: a narrow triangle with a flat tip.
-private struct NeedleShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let tipWidth = rect.width * 0.28
-        path.move(to: CGPoint(x: rect.midX - tipWidth / 2, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.midX + tipWidth / 2, y: rect.minY))
-        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-        path.closeSubpath()
-        return path
+/// Static meter face: background material, printed arc ticks, numeric scale
+/// labels, and optional caption. Keyed via `Equatable` so 30 Hz needle updates
+/// never re-evaluate or re-diff the face.
+private struct NeedleFaceView: View, Equatable {
+    @Environment(\.theme) private var theme
+
+    let size: CGSize
+    let marks: [NeedleMeter.Mark]
+    let warningThreshold: Double
+    let caption: String?
+    let isDimmed: Bool
+    let themeID: String
+    let isLight: Bool
+    let reduceTransparency: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.size == rhs.size
+            && lhs.marks == rhs.marks
+            && lhs.warningThreshold == rhs.warningThreshold
+            && lhs.caption == rhs.caption
+            && lhs.isDimmed == rhs.isDimmed
+            && lhs.themeID == rhs.themeID
+            && lhs.isLight == rhs.isLight
+            && lhs.reduceTransparency == rhs.reduceTransparency
+    }
+
+    var body: some View {
+        let pivot = CGPoint(x: size.width / 2, y: size.height * 1.06)
+        let radius = size.height * 0.86
+
+        ZStack {
+            MaterialSurface(theme.meterFaceMaterial)
+
+            Canvas(opaque: false) { context, canvasSize in
+                drawTicks(in: context, size: canvasSize)
+            }
+
+            ForEach(marks.indices, id: \.self) { index in
+                let mark = marks[index]
+                if let label = mark.label {
+                    let angle = NeedleMeter.angleFor(mark.position)
+                    let isWarning = mark.position >= warningThreshold
+                    let ink =
+                        isDimmed
+                        ? theme.colors.controlIdle
+                        : (isWarning ? theme.colors.meterZoneWarning : theme.colors.meterScale)
+                    let tickLength = size.height * (mark.isMajor ? 0.12 : 0.07)
+
+                    // Placed by direct trigonometry rather than
+                    // `.offset(...).rotationEffect(angle)` the way the tick
+                    // is: double rotation around the same anchor cancels out.
+                    let labelRadius = radius - tickLength - size.height * 0.10
+                    let radians = angle * .pi / 180
+                    let labelPoint = CGPoint(
+                        x: pivot.x + labelRadius * sin(radians),
+                        y: pivot.y - labelRadius * cos(radians)
+                    )
+                    Text(label)
+                        .font(theme.typography.caption)
+                        .foregroundStyle(ink)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .position(labelPoint)
+                }
+            }
+
+            if let caption {
+                Text(caption)
+                    .font(theme.typography.caption)
+                    .foregroundStyle(isDimmed ? theme.colors.controlIdle : theme.colors.meterScale)
+                    .position(x: size.width / 2, y: size.height * 0.62)
+            }
+        }
+    }
+
+    private func drawTicks(in context: GraphicsContext, size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+
+        let pivot = CGPoint(x: size.width / 2, y: size.height * 1.06)
+        let radius = size.height * 0.86
+        let tickWidth = max(size.width * 0.006, 1)
+
+        var normalTicks = Path()
+        var warningTicks = Path()
+
+        for mark in marks {
+            let angle = NeedleMeter.angleFor(mark.position)
+            let radians = angle * .pi / 180
+            let tickLength = size.height * (mark.isMajor ? 0.12 : 0.07)
+            let rect = CGRect(
+                x: -tickWidth / 2,
+                y: -radius,
+                width: tickWidth,
+                height: tickLength
+            )
+            let tick = Path(roundedRect: rect, cornerRadius: tickWidth / 2)
+            let transform = CGAffineTransform(translationX: pivot.x, y: pivot.y)
+                .rotated(by: radians)
+
+            if mark.position >= warningThreshold {
+                warningTicks.addPath(tick, transform: transform)
+            } else {
+                normalTicks.addPath(tick, transform: transform)
+            }
+        }
+
+        if isDimmed {
+            var allTicks = normalTicks
+            allTicks.addPath(warningTicks)
+            if !allTicks.isEmpty {
+                context.fill(allTicks, with: .color(theme.colors.controlIdle))
+            }
+        } else {
+            if !normalTicks.isEmpty {
+                context.fill(normalTicks, with: .color(theme.colors.meterScale))
+            }
+            if !warningTicks.isEmpty {
+                context.fill(warningTicks, with: .color(theme.colors.meterZoneWarning))
+            }
+        }
     }
 }
 

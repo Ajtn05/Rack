@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.3 — faster audio processing and lower background activity (preview)
+
+- Skip idle audio effects and combine output processing to reduce work in the
+  audio callback. Reset reverb and delay without clearing their full buffers.
+- Run spectrum analysis on demand and pause live displays when the rack window
+  is hidden. Poll visible meters less often during sustained silence.
+- Refresh Core Audio devices and processes when they change. Apply per-app
+  volume adjustments from memory and fix a leak in device metadata reads.
+- Make the meters and EQ curve cheaper to draw, and save presets off the UI thread.
+
+See [release notes](docs/releases/0.0.3.md).
+
 ## 0.0.2 — configurable UI components (preview candidate)
 
 - Add Settings with switches for showing or hiding rack components.

@@ -9,6 +9,7 @@ import SwiftUI
 /// it is operated.
 public struct RotaryControl: View {
     @Environment(\.theme) private var theme
+    @Environment(\.rackReduceTransparency) private var reduceTransparency
 
     private let label: String
     private let value: Double
@@ -70,7 +71,7 @@ public struct RotaryControl: View {
 
     /// Sweep of the indicator, leaving a gap at the bottom so the ends of the
     /// range are visually distinct.
-    private static let sweepDegrees: Double = 280
+    fileprivate static let sweepDegrees: Double = 280
 
     /// - Parameter detentAtCentre: also makes the control **bipolar** — its
     ///   arc is drawn from twelve o'clock outward in whichever direction the
@@ -129,35 +130,14 @@ public struct RotaryControl: View {
         // the single most common way this effect gets built backwards, and
         // it reads instantly as wrong even to someone who cannot say why.
         ZStack {
-            // The skirt: the fixed collar a knob sits in, with tick marks
-            // around the travel. Drawn under the cap so the cap's own shadow
-            // falls onto it.
-            if hasSkirt {
-                skirt
-            }
-
-            // The cap: face, bevel and rim as one stack, so the bevel is an
-            // overlay *on the face* rather than a separate sibling.
-            //
-            // It was a sibling, briefly, and the bug is worth recording: a
-            // bare `Circle()` in a `ZStack` is not an empty placeholder to
-            // hang an overlay on — with no `.fill` it renders filled with the
-            // default foreground style, so it painted a pale disc straight
-            // over every knob face on every dark theme.
-            Circle()
-                .fill(knobFaceStyle)
-                .bevelled(Circle(), theme.knobBevel)
-                .overlay(
-                    Circle().strokeBorder(theme.colors.knobRing, lineWidth: ringWidth)
-                )
-                // The cap stands proud of its skirt, lit by the window's own
-                // light source rather than by an offset chosen here.
-                .litShadow(
-                    height: theme.chrome.knobStyle == .raised ? diameter * 0.06 : 0,
-                    lighting: theme.lighting,
-                    color: theme.colors.panelShadow
-                )
-                .padding(capInset)
+            RotaryKnobBase(
+                diameter: diameter,
+                variant: variant,
+                themeID: theme.id,
+                isLight: theme.chrome.isLight,
+                reduceTransparency: reduceTransparency
+            )
+            .equatable()
 
             // The arc. A bipolar control draws from top-centre outward in the
             // direction it has moved; a unipolar one fills from its start.
@@ -209,64 +189,14 @@ public struct RotaryControl: View {
         )
     }
 
-    /// The knob cap's own surface, from the theme's material rather than a
-    /// flat fill — brushed, moulded, anodised, whatever the theme says the
-    /// part is made of.
-    private var knobFaceStyle: some ShapeStyle {
-        // `MaterialSurface` is a View, not a ShapeStyle, so a textured cap is
-        // drawn as a masked surface rather than as a fill. Flat is the common
-        // case and stays a plain fill, which costs nothing.
-        capMaterial.baseColor
-    }
-
-    /// The cap's material, honouring the theme's colour-coding if it has any.
-    /// A theme with no alternate falls back to its one knob material, so a
-    /// caller never has to know whether the distinction exists.
-    private var capMaterial: ThemeMaterial {
-        switch variant {
-        case .primary: theme.knobMaterial
-        case .secondary: theme.knobAlternateMaterial ?? theme.knobMaterial
-        }
-    }
-
-    /// A raised knob's ring reads as a trim ring — brass, chrome, whatever
-    /// the theme's `knobRing` is — rather than the hairline edge a flush
-    /// knob is content with.
-    private var ringWidth: CGFloat {
-        let hairline = max(theme.chrome.borderWidth, 1)
-        return theme.chrome.knobStyle == .raised ? hairline * 2.5 : hairline
-    }
-
     /// How far the cap sits inside the control's bounds, leaving room for the
     /// skirt around it. No skirt means the cap is the whole knob.
     private var capInset: CGFloat {
-        hasSkirt ? diameter * 0.11 : 0
+        Self.capInset(diameter: diameter, hasSkirt: theme.chrome.knobStyle == .raised)
     }
 
-    /// Whether this theme's knobs have a machined collar with tick marks.
-    /// Tied to `knobStyle`: a flush knob is a flat disc with nothing around
-    /// it, and hanging a skirt on one would contradict what flush means.
-    private var hasSkirt: Bool { theme.chrome.knobStyle == .raised }
-
-    /// The fixed collar the cap turns inside, with tick marks around the
-    /// travel. Part of the panel, not part of the knob — so it never rotates,
-    /// and the cap's shadow falls onto it.
-    private var skirt: some View {
-        let tickCount = 11
-        return ZStack {
-            Circle().fill(theme.colors.panelShadow.opacity(0.18))
-
-            ForEach(0..<tickCount, id: \.self) { index in
-                let t = Double(index) / Double(tickCount - 1)
-                Capsule()
-                    .fill(theme.colors.labelSecondary)
-                    .frame(width: max(diameter * 0.018, 1), height: diameter * 0.07)
-                    .offset(y: -diameter * 0.455)
-                    .rotationEffect(
-                        .degrees(-Self.sweepDegrees / 2 + t * Self.sweepDegrees)
-                    )
-            }
-        }
+    fileprivate static func capInset(diameter: CGFloat, hasSkirt: Bool) -> CGFloat {
+        hasSkirt ? diameter * 0.11 : 0
     }
 
     /// The mark that says where the knob is pointing.
@@ -332,6 +262,123 @@ public struct RotaryControl: View {
         let centre = (range.lowerBound + range.upperBound) / 2
         let window = (range.upperBound - range.lowerBound) * 0.03
         return abs(value - centre) < window ? centre : value
+    }
+}
+
+/// Static skirt, cap, bevel, rim, and cast shadow for `RotaryControl`,
+/// isolated via `Equatable` so dragging a knob only updates the arc and
+/// indicator.
+private struct RotaryKnobBase: View, Equatable {
+    @Environment(\.theme) private var theme
+
+    let diameter: CGFloat
+    let variant: RotaryControl.Variant
+    let themeID: String
+    let isLight: Bool
+    let reduceTransparency: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.diameter == rhs.diameter
+            && lhs.variant == rhs.variant
+            && lhs.themeID == rhs.themeID
+            && lhs.isLight == rhs.isLight
+            && lhs.reduceTransparency == rhs.reduceTransparency
+    }
+
+    var body: some View {
+        ZStack {
+            // The skirt: the fixed collar a knob sits in, with tick marks
+            // around the travel. Drawn under the cap so the cap's own shadow
+            // falls onto it.
+            if hasSkirt {
+                Canvas(opaque: false) { context, size in
+                    drawSkirt(in: context, size: size)
+                }
+            }
+
+            // The cap: face, bevel and rim as one stack, so the bevel is an
+            // overlay *on the face* rather than a separate sibling.
+            Circle()
+                .fill(capMaterial.baseColor)
+                .bevelled(Circle(), theme.knobBevel)
+                .overlay(
+                    Circle().strokeBorder(theme.colors.knobRing, lineWidth: ringWidth)
+                )
+                // The cap stands proud of its skirt, lit by the window's own
+                // light source rather than by an offset chosen here.
+                .litShadow(
+                    height: hasSkirt ? diameter * 0.06 : 0,
+                    lighting: theme.lighting,
+                    color: theme.colors.panelShadow
+                )
+                .padding(capInset)
+        }
+        .frame(width: diameter, height: diameter)
+    }
+
+    /// Whether this theme's knobs have a machined collar with tick marks.
+    /// Tied to `knobStyle`: a flush knob is a flat disc with nothing around
+    /// it, and hanging a skirt on one would contradict what flush means.
+    private var hasSkirt: Bool { theme.chrome.knobStyle == .raised }
+
+    private var capInset: CGFloat {
+        RotaryControl.capInset(diameter: diameter, hasSkirt: hasSkirt)
+    }
+
+    /// The cap's material, honouring the theme's colour-coding if it has any.
+    /// A theme with no alternate falls back to its one knob material, so a
+    /// caller never has to know whether the distinction exists.
+    private var capMaterial: ThemeMaterial {
+        switch variant {
+        case .primary: theme.knobMaterial
+        case .secondary: theme.knobAlternateMaterial ?? theme.knobMaterial
+        }
+    }
+
+    /// A raised knob's ring reads as a trim ring — brass, chrome, whatever
+    /// the theme's `knobRing` is — rather than the hairline edge a flush
+    /// knob is content with.
+    private var ringWidth: CGFloat {
+        let hairline = max(theme.chrome.borderWidth, 1)
+        return hasSkirt ? hairline * 2.5 : hairline
+    }
+
+    /// The fixed collar the cap turns inside, with 11 tick marks around the
+    /// travel drawn in a single Canvas.
+    private func drawSkirt(in context: GraphicsContext, size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
+
+        let bounds = CGRect(origin: .zero, size: size)
+        context.fill(
+            Path(ellipseIn: bounds),
+            with: .color(theme.colors.panelShadow.opacity(0.18))
+        )
+
+        let tickCount = 11
+        let sweep = RotaryControl.sweepDegrees
+        let center = CGPoint(x: size.width / 2, y: size.height / 2)
+        let tickWidth = max(diameter * 0.018, 1)
+        let tickHeight = diameter * 0.07
+        let tickRect = CGRect(
+            x: -tickWidth / 2,
+            y: -diameter * 0.455 - tickHeight / 2,
+            width: tickWidth,
+            height: tickHeight
+        )
+        let baseTick = Path(
+            roundedRect: tickRect,
+            cornerRadius: min(tickWidth, tickHeight) / 2
+        )
+
+        var ticks = Path()
+        for index in 0..<tickCount {
+            let t = Double(index) / Double(tickCount - 1)
+            let radians = (-sweep / 2 + t * sweep) * .pi / 180
+            let transform = CGAffineTransform(translationX: center.x, y: center.y)
+                .rotated(by: radians)
+            ticks.addPath(baseTick, transform: transform)
+        }
+        context.fill(ticks, with: .color(theme.colors.labelSecondary))
     }
 }
 

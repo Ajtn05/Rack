@@ -2,42 +2,24 @@ import AudioCore
 import Foundation
 import os
 
-/// Engine lifecycle: start/stop/toggle, the state-change observer, the poll
-/// loop, the standby state machine, and folding diagnostics into the meters.
-///
-/// The most tightly coupled part of the controller — nearly every function
-/// here touches `tap` and the poll/standby state together — so unlike
-/// `EngineController+Shell.swift` this is not a low-coupling extraction, just
-/// a large, coherent one: "what happens while the engine is running" is one
-/// concern, even though it is not a small one.
+/// The UI work needed by the panels currently on screen.
+enum MonitoringMode: Equatable {
+    case suspended
+    case diagnostics
+    case meters(analyzer: AnalyzerMode?, compressor: Bool, limiter: Bool, input: Bool)
+
+    var analyzer: AnalyzerMode? {
+        guard case .meters(let analyzer, _, _, _) = self else { return nil }
+        return analyzer
+    }
+}
+
 extension EngineController {
-    /// Meters need to be sampled at something like display rate. At 10 Hz the
-    /// bar shows the maximum of each 100 ms window and steps between them,
-    /// which reads as lag however good the ballistics are.
-    ///
-    /// Thirty rather than sixty: each tick is a cross-actor round trip to
-    /// `tap.diagnostics()` plus an `@Observable` mutation that walks every view
-    /// reading a meter, and doing that sixty times a second was measurable
-    /// idle energy for a difference nothing downstream could show — the
-    /// ballistics in `PeakMeter` and `SpectrumBallistics` already smooth
-    /// between samples, so halving the sample rate halves the CPU work behind
-    /// a display that looks the same.
-    private static let pollInterval = Duration.milliseconds(33)
-
-    /// How long since the last control change before the display goes to
-    /// standby and monitoring stops entirely — see `enterDisplayIdle`.
     private static let idleThreshold = Duration.seconds(20)
+    private static let heartbeatInterval = Duration.seconds(5)
+    private static let silenceThreshold = Duration.milliseconds(500)
 
-    /// How often the process list, the device list, and the heartbeat log line
-    /// are refreshed.
-    ///
-    /// Slower than the meter poll on purpose: enumerating every audio process
-    /// and every audio device is a real handful of Core Audio calls each, not
-    /// the relaxed atomic loads a meter tick costs, and nothing downstream
-    /// needs it fresher than "a newly launched app shows up within a few
-    /// seconds." Five rather than two roughly halves that cost for a change no
-    /// one can see happen.
-    private static let heartbeatInterval: Double = 5
+    static let log = Logger(subsystem: "dev.rack.Rack", category: "engine")
 
     // MARK: - Control
 
@@ -56,10 +38,13 @@ extension EngineController {
     public func start() {
         errorDetail = nil
         setPoweredOn(true)
-        Task { [tap, parameters, appMix, micMonitor] in
+        Task { [weak self, tap, captureTask] in
+            await captureTask?.value
+            guard let self, self.isPoweredOn else { return }
             await tap.adopt(
-                parameters: parameters, appMix: appMix, micMonitor: micMonitor
+                parameters: self.parameters, appMix: self.appMix, micMonitor: self.micMonitor
             )
+            guard self.isPoweredOn else { return }
             do {
                 try await tap.start()
             } catch {
@@ -93,247 +78,223 @@ extension EngineController {
     }
 
     private func apply(_ state: SystemAudioTap.State) {
+        hardwareRefreshTask?.cancel()
+        hardwareRefreshTask = nil
+
         switch state {
         case .idle:
             status = .idle
-            stopPolling()
-            clearMeters()
         case .starting:
             status = .starting
             startingAt = ContinuousClock.now
             Self.log.notice("engine starting")
         case .running(let info):
             status = .running
+            var next = readout
             if let startingAt {
-                readout.lastStartMilliseconds =
-                    (ContinuousClock.now - startingAt).seconds * 1000
+                next.lastStartMilliseconds = (ContinuousClock.now - startingAt).seconds * 1000
                 self.startingAt = nil
             }
+            next.deviceName = info.outputDeviceName
+            next.outputDeviceUID = info.outputDeviceUID
+            next.sampleRate = info.sampleRate
+            next.outputChannelCount = info.outputChannelCount
+            let rateChanged = readout.sampleRate != next.sampleRate
+            if next != readout { readout = next }
+            if rateChanged { refreshResponseCurve() }
+
             Self.log.notice(
                 """
                 engine running — device \(info.outputDeviceName, privacy: .public) \
                 (\(info.outputDeviceUID, privacy: .public)) \
                 \(info.sampleRate, privacy: .public) Hz \
                 → \(info.outputChannelCount, privacy: .public) out \
-                — up in \(self.readout.lastStartMilliseconds, privacy: .public) ms
+                — up in \(next.lastStartMilliseconds, privacy: .public) ms
                 """
             )
-            readout.deviceName = info.outputDeviceName
-            readout.outputDeviceUID = info.outputDeviceUID
-            readout.sampleRate = info.sampleRate
-            readout.outputChannelCount = info.outputChannelCount
-            // The filters are designed for a rate, so the curve is only true
-            // at that rate. A device change is where it moves.
-            refreshResponseCurve()
-            // The device may have changed under us — that is most of what a
-            // .running transition means after the first one — so this is the
-            // moment to reconsider which preset applies.
             evaluateAutoSwitch()
-            startPolling()
-            Task { [weak self, tap] in
-                let snapshot = await tap.deviceSnapshot()
-                guard let self else { return }
-                self.audioProcesses = snapshot.audioProcesses
-                self.outputDevices = snapshot.outputDevices
-                self.inputDevices = snapshot.inputDevices
-                self.controlledApplicationIDs = snapshot.controlledApplicationIDs
-                self.isMicHeldForFeedback = snapshot.isMicHeldForFeedback
+            lastHardwareRevision = nil
+            if requestedMonitoringMode == .suspended {
+                // The device selection and rules still need current hardware
+                // information when the display has no polling loop.
+                hardwareRefreshTask = Task { [weak self, tap] in
+                    let snapshot = await tap.hardwareSnapshot()
+                    guard !Task.isCancelled, let self else { return }
+                    self.applyHardware(snapshot)
+                }
             }
         case .stopped:
             status = .stopped
             Self.log.notice("engine stopped")
-            stopPolling()
-            clearMeters()
         case .failed(let error):
             status = .failed(error.symbolicName ?? error.fourCharCode ?? "\(error.status)")
             errorDetail = error.description
             Self.log.error("engine failed — \(error.description, privacy: .public)")
-            stopPolling()
+        }
+
+        if !status.isRunning, status != .starting {
+            if isDisplayIdle { isDisplayIdle = false }
             clearMeters()
         }
+        updateMonitoring()
     }
 
-    /// Put the meters back to silence.
-    ///
-    /// Every path out of `.running` ends here. Only `.stopped` used to, so an
-    /// engine that failed — or one that went back to idle — left the bars and
-    /// the peak reading frozen at whatever had last been playing, which is the
-    /// one moment a stale number is most likely to be believed.
-    private func clearMeters() {
-        meterLeft.reset()
-        meterRight.reset()
-        vuLeft.reset()
-        vuRight.reset()
-        correlation.reset()
-        // Peaks to silence, and the gain-reduction needles to their baseline
-        // (no reduction) rather than frozen at the last reading — the same
-        // reason the ballistic meters above reset. This is what a needle shows
-        // in standby: its resting position, not wherever it happened to be when
-        // the poll stopped.
-        levels = EngineLevels()
-        // For the same reason: a spectrum left on screen after the engine goes
-        // away is a picture of audio that stopped.
-        clearSpectrum()
-        clearGoniometer()
+    private var requestedMonitoringMode: MonitoringMode {
+        guard status.isRunning, isWindowVisible, !isDisplayIdle else { return .suspended }
+
+        let analyzer = enabledPanels.contains(.analyzer) ? analyzerMode : nil
+        let compressor = enabledPanels.contains(.compressor)
+        let limiter = enabledPanels.contains(.limiter)
+        let input = enabledPanels.contains(.input)
+        if analyzer != nil || compressor || limiter || input {
+            return .meters(analyzer: analyzer, compressor: compressor, limiter: limiter, input: input)
+        }
+        return enabledPanels.contains(.diagnostics) ? .diagnostics : .suspended
     }
 
-    /// Logged rather than printed so that a build running outside a terminal —
-    /// which is every build, once this is a menu bar app — is still
-    /// diagnosable:
-    ///
-    ///     log stream --predicate 'subsystem == "dev.rack.Rack"'
-    static let log = Logger(subsystem: "dev.rack.Rack", category: "engine")
+    func updateMonitoring() {
+        let nextMode = requestedMonitoringMode
+        guard nextMode != monitoringMode else { return }
+        monitoringMode = nextMode
+        pollTask?.cancel()
+        pollTask = nil
+        slowPollSleep?.cancel()
+        slowPollSleep = nil
 
-    private func startPolling() {
-        guard pollTask == nil else { return }
-        // Powering on is itself an interaction — an amplifier that has sat
-        // switched off for an hour should not wake up already asleep — and
-        // this is also the one place that undoes a standby: the flag is
-        // cleared and the analyzer's capture re-armed for the current mode, so
-        // a wake from any path (an interaction, or a device rebuild that
-        // arrives while idle) ends up in the same running state.
-        isDisplayIdle = false
-        lastInteractionAt = ContinuousClock.now
-        applyAnalyzerMode()
+        if nextMode == .suspended || nextMode == .diagnostics {
+            clearMeters()
+        } else if nextMode.analyzer == nil {
+            clearAnalyzerMeters()
+        }
+
+        if nextMode != .suspended {
+            hardwareRefreshTask?.cancel()
+            hardwareRefreshTask = nil
+        }
+
+        // Order capture changes even when a window is hidden, shown, then
+        // hidden again while the first actor call is still outstanding.
+        let previousCapture = captureTask
+        previousCapture?.cancel()
+        let capture = Task { [tap] in
+            await previousCapture?.value
+            guard !Task.isCancelled else { return }
+            let analyzer = nextMode.analyzer
+            if nextMode != .suspended { _ = await tap.diagnostics() }
+            await tap.setSpectrumEnabled(analyzer?.needsSpectrumCapture == true)
+            await tap.setGoniometerEnabled(analyzer?.needsGoniometerCapture == true)
+            await tap.setCorrelationEnabled(analyzer != nil)
+        }
+        captureTask = capture
+
+        guard nextMode != .suspended else { return }
         pollTask = Task { [weak self, tap] in
+            await capture.value
             var lastTick = ContinuousClock.now
-            var secondsSinceLog = 0.0
+            var lastChange = lastTick
+            var nextHeartbeat = lastTick + Self.heartbeatInterval
 
             while !Task.isCancelled {
-                // Standby is checked before any work, so an untouched unit
-                // never does a round of monitoring just to decide it should
-                // have been asleep. Idle now ends the loop outright rather than
-                // slowing it — the display draws a placeholder and nothing here
-                // runs again until an interaction restarts polling.
-                if let self, self.isIdleTimeoutEnabled,
-                   (ContinuousClock.now - self.lastInteractionAt) > Self.idleThreshold {
-                    self.enterDisplayIdle()
+                guard let self else { return }
+                if self.isIdleTimeoutEnabled,
+                   ContinuousClock.now - self.lastInteractionAt >= Self.idleThreshold {
+                    self.forceDisplayIdle()
                     return
                 }
 
-                let diagnostics = await tap.diagnostics()
-                // `!Task.isCancelled` as well as a live self: a manual standby
-                // (`forceDisplayIdle`) cancels this task and rests the meters
-                // in the same main-actor turn, so a tick that was mid-await
-                // must not then apply a diagnostics reading over that baseline.
-                guard let self, !Task.isCancelled else { return }
+                let analyzer = nextMode.analyzer
+                let snapshot = await tap.pollSnapshot(
+                    includeSpectrum: analyzer?.needsSpectrumCapture == true,
+                    spectrumAfter: self.lastSpectrumSequence,
+                    includeGoniometer: analyzer?.needsGoniometerCapture == true,
+                    goniometerAfter: self.lastGoniometerWritten
+                )
+                guard !Task.isCancelled else { return }
 
-                // Measured rather than assumed: Task.sleep guarantees a floor,
-                // not a period, and the decay is wrong if we pretend otherwise.
                 let now = ContinuousClock.now
                 let elapsed = (now - lastTick).seconds
                 lastTick = now
-
-                self.apply(diagnostics, elapsed: elapsed)
-                // Independent of each other — neither reads what the other
-                // writes — so there is no reason to await them in sequence.
-                async let spectrumDrained: Void = self.drainSpectrum(tap: tap, now: now)
-                async let goniometerDrained: Void = self.drainGoniometer(tap: tap)
-                _ = await (spectrumDrained, goniometerDrained)
-                guard !Task.isCancelled else { return }
-
-                // A heartbeat every `heartbeatInterval`, so "is audio actually
-                // flowing?" is answerable from the log without a window open.
-                // The process list is refreshed on the same beat: enumerating
-                // it is a Core Audio round trip per process, which has no
-                // business happening at meter rate.
-                secondsSinceLog += elapsed
-                if secondsSinceLog >= Self.heartbeatInterval {
-                    secondsSinceLog = 0
-                    // The plumbing counters ride this beat rather than the
-                    // meter one — see `apply(_:elapsed:)`. They climb on every
-                    // buffer, so refreshing them thirty times a second kept
-                    // `readout` changing thirty times a second no matter what
-                    // the audio was doing, and dragged every view reading a
-                    // device name or a sample rate into redrawing with it.
-                    self.applyCounters(diagnostics)
-                    let snapshot = await tap.deviceSnapshot()
-                    guard !Task.isCancelled else { return }
-                    self.audioProcesses = snapshot.audioProcesses
-                    self.outputDevices = snapshot.outputDevices
-                    self.inputDevices = snapshot.inputDevices
-                    self.controlledApplicationIDs = snapshot.controlledApplicationIDs
-                    self.isMicHeldForFeedback = snapshot.isMicHeldForFeedback
-                    Self.log.info(
-                        """
-                        frames=\(diagnostics.framesRendered, privacy: .public) \
-                        ioprocs=\(diagnostics.buffersRendered, privacy: .public) \
-                        silent=\(diagnostics.silentBuffers, privacy: .public) \
-                        mismatched=\(diagnostics.mismatchedBuffers, privacy: .public) \
-                        in=\(diagnostics.inputChannelCount, privacy: .public)ch \
-                        peakL=\(diagnostics.peakLeft, privacy: .public) \
-                        peakR=\(diagnostics.peakRight, privacy: .public)
-                        """
-                    )
+                if self.applyMeters(snapshot, mode: nextMode, now: now, elapsed: elapsed) {
+                    lastChange = now
                 }
 
-                try? await Task.sleep(for: Self.pollInterval)
+                let heartbeat = now >= nextHeartbeat
+                if heartbeat {
+                    nextHeartbeat = now + Self.heartbeatInterval
+                    self.applyCounters(snapshot.diagnostics)
+                    Self.logHeartbeat(snapshot.diagnostics)
+                }
+                await self.refreshLists(for: snapshot, heartbeat: heartbeat)
+                guard !Task.isCancelled else { return }
+
+                if nextMode == .diagnostics {
+                    try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(200))
+                } else if now - max(lastChange, self.lastInteractionAt) >= Self.silenceThreshold {
+                    // Allow an interaction to interrupt the silent cadence.
+                    let sleep = Task {
+                        _ = try? await Task.sleep(for: .milliseconds(200), tolerance: .milliseconds(30))
+                    }
+                    self.slowPollSleep = sleep
+                    await sleep.value
+                    guard !Task.isCancelled else { return }
+                    self.slowPollSleep = nil
+                } else {
+                    try? await Task.sleep(for: .milliseconds(33), tolerance: .milliseconds(6))
+                }
             }
         }
     }
 
-    private func stopPolling() {
-        pollTask?.cancel()
-        pollTask = nil
-        // Standby describes a running amplifier nobody is touching, not a
-        // stopped one — the display goes dark for its own reason, not this
-        // one.
-        isDisplayIdle = false
-    }
-
-    /// Put the display to standby: end the poll loop and take the analyzer's
-    /// capture out of the IOProc, so an untouched unit costs nothing to
-    /// monitor. The always-on peak/VU/correlation accumulators stay running —
-    /// they are one add per sample and are what let a wake be instant — but the
-    /// spectrum and goniometer captures, which are real IOProc work plus a
-    /// whole analysis thread, are switched off. The audio keeps flowing; only
-    /// the looking at it stops. Called from inside the poll loop, which returns
-    /// immediately after.
-    private func enterDisplayIdle() {
-        guard !isDisplayIdle else { return }
-        isDisplayIdle = true
-        pollTask = nil
-        Task { [tap] in
-            await tap.setSpectrumEnabled(false)
-            await tap.setGoniometerEnabled(false)
+    func applyAnalyzerMode() {
+        if analyzerMode != .spectrum, analyzerMode != .overlay {
+            advance(\.spectrumBallistics) { $0.reset() }
         }
-        // Rest the on-screen meters so nothing is frozen mid-swing behind the
-        // standby placeholder.
-        clearMeters()
+        if analyzerMode != .pulse { advance(\.beatMeter) { $0.reset() } }
+        if !analyzerMode.needsSpectrumCapture {
+            lastSpectrumSequence = 0
+            lastSpectrumTick = nil
+        }
+        if !analyzerMode.needsGoniometerCapture { clearGoniometer() }
+        updateMonitoring()
     }
 
-    /// Wake the display from standby. Discards whatever the always-on meters
-    /// accumulated unseen while idle — a peak up to `idleThreshold` old is
-    /// stale, not live — and *then* resumes polling, so the first tick reads
-    /// only post-wake levels. `startPolling` clears the flag and re-arms
-    /// capture. A no-op if the display was not actually idle.
+    private func clearAnalyzerMeters() {
+        advance(\.meterLeft) { $0.reset() }
+        advance(\.meterRight) { $0.reset() }
+        advance(\.vuLeft) { $0.reset() }
+        advance(\.vuRight) { $0.reset() }
+        advance(\.correlation) { $0.reset() }
+        advance(\.spectrumBallistics) { $0.reset() }
+        advance(\.beatMeter) { $0.reset() }
+        lastSpectrumSequence = 0
+        lastSpectrumTick = nil
+        clearGoniometer()
+    }
+
+    private func clearGoniometer() {
+        if !goniometerSamples.isEmpty { goniometerSamples = [] }
+    }
+
+    private func clearMeters() {
+        clearAnalyzerMeters()
+        advance(\.compressorReductionDecibels) { $0 = 0 }
+        advance(\.limiterReductionDecibels) { $0 = 0 }
+        advance(\.feedbackDuckDecibels) { $0 = 0 }
+    }
+
     func exitDisplayIdle() {
         guard isDisplayIdle else { return }
         isDisplayIdle = false
-        Task { [weak self, tap] in
-            _ = await tap.diagnostics()
-            guard let self, self.status.isRunning, !self.isDisplayIdle else { return }
-            self.startPolling()
-        }
+        lastInteractionAt = ContinuousClock.now
+        updateMonitoring()
     }
 
-    /// Send the display to standby by hand, without waiting out `idleThreshold`
-    /// — the manual equivalent of the automatic trip, and independent of
-    /// whether the automatic one is even enabled. Only meaningful while the
-    /// engine is running and not already asleep; a no-op otherwise. Any
-    /// interaction wakes it again, exactly as an automatic idle does. Cancels
-    /// the poll loop rather than letting it notice on its own, so the standby
-    /// is immediate; the loop's `!Task.isCancelled` guard keeps a tick already
-    /// in flight from writing over the rested meters.
     public func forceDisplayIdle() {
         guard status.isRunning, !isDisplayIdle else { return }
-        pollTask?.cancel()
-        enterDisplayIdle()
+        isDisplayIdle = true
+        updateMonitoring()
     }
 
-    /// Flip the display between standby and awake — what the Standby button
-    /// calls. Off the front of an amplifier this is one button that both parks
-    /// the meters and brings them back.
     public func toggleDisplayIdle() {
         if isDisplayIdle {
             exitDisplayIdle()
@@ -342,40 +303,114 @@ extension EngineController {
         }
     }
 
-    /// Take a spectrum frame if there is a new one, and advance the ballistics.
-    ///
-    /// This is the coalescing point. The poll runs at display rate; the
-    /// analyzer publishes at thirty a second. Asking for anything *newer than*
-    /// the last sequence seen means the majority of polls find nothing, touch
-    /// no observable state, and redraw nothing — rather than reassigning an
-    /// identical array sixty times a second and inviting SwiftUI to rebuild the
-    /// panel each time.
-    ///
-    /// The ballistics are advanced by the gap between frames rather than by the
-    /// poll interval, so the decay is right whatever rate either side runs at.
-    private func drainSpectrum(tap: SystemAudioTap, now: ContinuousClock.Instant) async {
-        guard analyzerMode.needsSpectrumCapture else { return }
-        guard let frame = await tap.spectrumFrame(after: lastSpectrumSequence) else {
-            return
+    private func applyMeters(
+        _ snapshot: SystemAudioTap.PollSnapshot,
+        mode: MonitoringMode,
+        now: ContinuousClock.Instant,
+        elapsed: Double
+    ) -> Bool {
+        let newSession = snapshot.sessionGeneration != lastSessionGeneration
+        if newSession {
+            lastSessionGeneration = snapshot.sessionGeneration
+            lastSpectrumSequence = 0
+            lastSpectrumTick = nil
+            lastGoniometerWritten = 0
         }
-        guard !Task.isCancelled, status.isRunning, !isDisplayIdle,
-              analyzerMode.needsSpectrumCapture else { return }
+        guard case .meters(let analyzer, let compressor, let limiter, let input) = mode else {
+            return false
+        }
 
-        let elapsed = lastSpectrumTick.map { (now - $0).seconds } ?? 0
-        lastSpectrumTick = now
-        lastSpectrumSequence = frame.sequence
-        let clampedElapsed = min(max(elapsed, 0), 1)
-        spectrumBallistics.update(
-            bandsDecibels: frame.bandsDecibels,
-            elapsed: clampedElapsed
-        )
-        beatMeter.update(
-            bassDecibels: BeatMeter.bassLevel(
-                bandsDecibels: frame.bandsDecibels,
-                bandFrequencies: Self.bandFrequencies(count: frame.bandsDecibels.count)
-            ),
-            elapsed: clampedElapsed
-        )
+        let diagnostics = snapshot.diagnostics
+        var changed = newSession
+        if analyzer != nil {
+            changed = advance(\.meterLeft) {
+                $0.update(linearPeak: diagnostics.peakLeft, elapsed: elapsed)
+            } || changed
+            changed = advance(\.meterRight) {
+                $0.update(linearPeak: diagnostics.peakRight, elapsed: elapsed)
+            } || changed
+            changed = advance(\.correlation) {
+                $0.update(rawCorrelation: diagnostics.correlation, elapsed: elapsed)
+            } || changed
+            changed = advance(\.vuLeft) {
+                $0.update(linearAverage: diagnostics.vuLeft, elapsed: elapsed)
+            } || changed
+            changed = advance(\.vuRight) {
+                $0.update(linearAverage: diagnostics.vuRight, elapsed: elapsed)
+            } || changed
+        }
+        if compressor {
+            changed = advance(\.compressorReductionDecibels) {
+                $0 = Self.displayReduction(diagnostics.compressorReductionDecibels)
+            } || changed
+        }
+        if limiter {
+            changed = advance(\.limiterReductionDecibels) {
+                $0 = Self.displayReduction(diagnostics.limiterReductionDecibels)
+            } || changed
+        }
+        if input {
+            changed = advance(\.feedbackDuckDecibels) {
+                $0 = Self.displayReduction(diagnostics.feedbackDuckDecibels)
+            } || changed
+        }
+        if let frame = snapshot.spectrumFrame {
+            let elapsed = lastSpectrumTick.map { (now - $0).seconds } ?? elapsed
+            lastSpectrumTick = now
+            lastSpectrumSequence = frame.sequence
+            let frameElapsed = min(max(elapsed, 0), 1)
+            switch analyzer {
+            case .spectrum, .overlay:
+                changed = advance(\.spectrumBallistics) {
+                    $0.update(bandsDecibels: frame.bandsDecibels, elapsed: frameElapsed)
+                } || changed
+            case .pulse:
+                let bass = BeatMeter.bassLevel(
+                    bandsDecibels: frame.bandsDecibels,
+                    bandFrequencies: Self.bandFrequencies(count: frame.bandsDecibels.count)
+                )
+                changed = advance(\.beatMeter) {
+                    $0.update(bassDecibels: bass, elapsed: frameElapsed)
+                } || changed
+            default:
+                break
+            }
+        }
+        if let samples = snapshot.goniometerSamples {
+            lastGoniometerWritten = snapshot.goniometerWritten
+            if samples != goniometerSamples {
+                goniometerSamples = samples
+                changed = true
+            }
+        }
+
+        return changed || diagnostics.peakLeft != 0 || diagnostics.peakRight != 0
+            || diagnostics.compressorReductionDecibels != 0
+            || diagnostics.limiterReductionDecibels != 0
+            || diagnostics.feedbackDuckDecibels != 0
+            || !analyzerIsAtRest(in: analyzer)
+    }
+
+    private func analyzerIsAtRest(in mode: AnalyzerMode?) -> Bool {
+        guard let mode else { return true }
+        guard meterLeft.holdDecibels == -.infinity, meterRight.holdDecibels == -.infinity,
+              correlation.value == 0
+        else { return false }
+
+        switch mode {
+        case .spectrum, .overlay:
+            return spectrumBallistics.isAtRest
+        case .pulse:
+            return beatMeter.position == 0
+        case .goniometer, .oscilloscope:
+            return goniometerSamples.allSatisfy { $0.left == 0 && $0.right == 0 }
+        case .vu, .response, .off:
+            return true
+        }
+    }
+
+    private static func displayReduction(_ decibels: Float) -> Float {
+        decibels < 0.01 ? 0 : decibels
     }
 
     /// The band centres for a frame of `count` bands.
@@ -400,91 +435,83 @@ extension EngineController {
         return values
     }
 
-    /// Take a fresh window of raw stereo pairs, if the goniometer is what is
-    /// selected.
-    ///
-    /// No sequence number to compare against, unlike `drainSpectrum` — there
-    /// is no background producer publishing discrete frames here, just a
-    /// ring that is always a little further along each time it is asked, so
-    /// every poll's snapshot is by construction newer than the last.
-    private func drainGoniometer(tap: SystemAudioTap) async {
-        guard analyzerMode.needsGoniometerCapture else { return }
-        guard let samples = await tap.goniometerSnapshot() else { return }
-        guard !Task.isCancelled, status.isRunning, !isDisplayIdle,
-              analyzerMode.needsGoniometerCapture else { return }
-        goniometerSamples = samples
+    /// Populate an applications-only layout when it is shown, without a timer.
+    func refreshApplicationsIfMonitoringIsSuspended() async {
+        guard status.isRunning, isWindowVisible, requestedMonitoringMode == .suspended else {
+            return
+        }
+        let processes = await tap.processesSnapshot()
+        guard !Task.isCancelled, requestedMonitoringMode == .suspended else { return }
+        if audioProcesses != processes { audioProcesses = processes }
     }
 
-    /// Fold one poll's diagnostics into the meters.
-    ///
-    /// Every assignment here is guarded by an equality test, and that is not
-    /// belt-and-braces. `@Observable` fires its observers on *assignment*, not
-    /// on change, so writing a value equal to the one already there still
-    /// invalidates every view reading it. Assigning the same settled peak
-    /// thirty times a second is a redraw of the whole analyzer thirty times a
-    /// second for a picture nobody could tell from the last one — which is
-    /// exactly what a paused or silent system used to cost.
-    ///
-    /// The plumbing counters are deliberately not here: they climb on every
-    /// single buffer, so refreshing them at meter rate meant `readout` changed
-    /// at meter rate *by construction*, whatever the audio was doing. They are
-    /// diagnostics, they are read at a glance, and `pollHeartbeat` refreshes
-    /// them on its own much slower beat.
-    private func apply(_ diagnostics: SystemAudioTap.Diagnostics, elapsed: Double) {
-        let newLevels = EngineLevels(
-            peakLeft: diagnostics.peakLeft,
-            peakRight: diagnostics.peakRight,
-            compressorReductionDecibels: diagnostics.compressorReductionDecibels,
-            limiterReductionDecibels: diagnostics.limiterReductionDecibels,
-            feedbackDuckDecibels: diagnostics.feedbackDuckDecibels
-        )
-        if newLevels != levels { levels = newLevels }
-
-        // Advanced in a local and written back only if the ballistic actually
-        // moved, for the reason above: `meterLeft.update(…)` mutates in place,
-        // and an in-place mutation is an assignment as far as observation is
-        // concerned. Once a meter has settled — silence, a paused track, a
-        // steady tone — these stop firing entirely and the analyzer stops
-        // redrawing until something happens.
-        advance(&meterLeft) { $0.update(linearPeak: diagnostics.peakLeft, elapsed: elapsed) }
-        advance(&meterRight) { $0.update(linearPeak: diagnostics.peakRight, elapsed: elapsed) }
-        advance(&vuLeft) { $0.update(linearAverage: diagnostics.vuLeft, elapsed: elapsed) }
-        advance(&vuRight) { $0.update(linearAverage: diagnostics.vuRight, elapsed: elapsed) }
-        advance(&correlation) {
-            $0.update(rawCorrelation: diagnostics.correlation, elapsed: elapsed)
+    private func refreshLists(for snapshot: SystemAudioTap.PollSnapshot, heartbeat: Bool) async {
+        if snapshot.hardwareRevision != lastHardwareRevision {
+            let hardware = await tap.hardwareSnapshot()
+            guard !Task.isCancelled else { return }
+            lastHardwareRevision = snapshot.hardwareRevision
+            applyHardware(hardware)
+        }
+        if snapshot.processRevision != lastProcessRevision
+            || (heartbeat && enabledPanels.contains(.applications))
+        {
+            let processes = await tap.processesSnapshot()
+            guard !Task.isCancelled else { return }
+            lastProcessRevision = snapshot.processRevision
+            if audioProcesses != processes { audioProcesses = processes }
         }
     }
 
-    /// Fold the plumbing counters into `readout`, on the heartbeat rather than
-    /// on the meter beat.
-    ///
-    /// One assignment of the whole struct, guarded by an equality test, so a
-    /// steady engine invalidates nothing at all. `EngineReadout` is `Equatable`
-    /// precisely so this can be one comparison rather than ten.
-    private func applyCounters(_ diagnostics: SystemAudioTap.Diagnostics) {
-        var next = readout
-        next.framesRendered = diagnostics.framesRendered
-        next.buffersRendered = diagnostics.buffersRendered
-        next.silentBuffers = diagnostics.silentBuffers
-        next.mismatchedBuffers = diagnostics.mismatchedBuffers
-        next.inputChannelCount = diagnostics.inputChannelCount
-        next.dspFaults = diagnostics.dspFaults
-        next.publicationCount = diagnostics.publicationCount
-        guard next != readout else { return }
-        readout = next
+    private func applyHardware(_ snapshot: DeviceSnapshot) {
+        hasHardwareSnapshot = true
+        if outputDevices != snapshot.outputDevices { outputDevices = snapshot.outputDevices }
+        if inputDevices != snapshot.inputDevices { inputDevices = snapshot.inputDevices }
+        if controlledApplicationIDs != snapshot.controlledApplicationIDs {
+            controlledApplicationIDs = snapshot.controlledApplicationIDs
+        }
+        if isMicHeldForFeedback != snapshot.isMicHeldForFeedback {
+            isMicHeldForFeedback = snapshot.isMicHeldForFeedback
+        }
     }
 
-    /// Run `step` over a copy of an observable value and write it back only if
-    /// it changed — the "assignment, not change, is what fires observers"
-    /// workaround `apply(_:elapsed:)` documents, in one place rather than
-    /// spelled out at each of the five meters.
+    private func applyCounters(_ diagnostics: SystemAudioTap.Diagnostics) {
+        let next = EngineCounters(
+            framesRendered: diagnostics.framesRendered,
+            buffersRendered: diagnostics.buffersRendered,
+            silentBuffers: diagnostics.silentBuffers,
+            mismatchedBuffers: diagnostics.mismatchedBuffers,
+            inputChannelCount: diagnostics.inputChannelCount,
+            dspFaults: diagnostics.dspFaults,
+            publicationCount: diagnostics.publicationCount
+        )
+        if next != counters { counters = next }
+    }
+
+    private static func logHeartbeat(_ diagnostics: SystemAudioTap.Diagnostics) {
+        log.info(
+            """
+            frames=\(diagnostics.framesRendered, privacy: .public) \
+            ioprocs=\(diagnostics.buffersRendered, privacy: .public) \
+            silent=\(diagnostics.silentBuffers, privacy: .public) \
+            mismatched=\(diagnostics.mismatchedBuffers, privacy: .public) \
+            in=\(diagnostics.inputChannelCount, privacy: .public)ch \
+            peakL=\(diagnostics.peakLeft, privacy: .public) \
+            peakR=\(diagnostics.peakRight, privacy: .public)
+            """
+        )
+    }
+
+    /// Avoids Observation's in-place mutation accessor for unchanged meters.
+    @discardableResult
     private func advance<Value: Equatable>(
-        _ storage: inout Value,
+        _ keyPath: ReferenceWritableKeyPath<EngineController, Value>,
         _ step: (inout Value) -> Void
-    ) {
-        var next = storage
+    ) -> Bool {
+        let current = self[keyPath: keyPath]
+        var next = current
         step(&next)
-        guard next != storage else { return }
-        storage = next
+        guard next != current else { return false }
+        self[keyPath: keyPath] = next
+        return true
     }
 }

@@ -21,7 +21,11 @@ enum AudioProperty {
         return AudioObjectHasProperty(objectID, &address)
     }
 
-    /// Read a fixed-size property into a value of type `T`.
+    /// Read a fixed-size value property into `T`.
+    ///
+    /// Uses stack-allocated temporary storage to avoid per-read heap
+    /// allocations. Only for trivial value types — `CFString` and other
+    /// CoreFoundation objects must use dedicated helpers such as `readString`.
     static func read<T>(
         _ objectID: AudioObjectID,
         _ address: AudioObjectPropertyAddress,
@@ -30,25 +34,45 @@ enum AudioProperty {
     ) throws -> T {
         var address = address
         var size = UInt32(MemoryLayout<T>.size)
-        let buffer = UnsafeMutablePointer<T>.allocate(capacity: 1)
-        defer { buffer.deallocate() }
-
-        try AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, buffer)
-            .orThrow("AudioObjectGetPropertyData", context)
-        return buffer.pointee
+        return try withUnsafeTemporaryAllocation(of: T.self, capacity: 1) { buffer in
+            guard let base = buffer.baseAddress else {
+                throw CoreAudioError(
+                    operation: "AudioObjectGetPropertyData",
+                    status: kAudioHardwareUnspecifiedError,
+                    context: context
+                )
+            }
+            try AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, base)
+                .orThrow("AudioObjectGetPropertyData", context)
+            return base.pointee
+        }
     }
 
     /// Read a property whose value is a CFString — device UIDs and names.
     ///
-    /// Core Audio hands back a +1 reference; binding it to a Swift `CFString`
-    /// lets ARC release it at scope exit, which balances.
+    /// Core Audio hands back a +1 reference; receiving it via `Unmanaged`
+    /// and calling `takeRetainedValue()` balances the retain count without
+    /// leaking or touching uninitialized reference memory.
     static func readString(
         _ objectID: AudioObjectID,
         _ address: AudioObjectPropertyAddress,
         context: String? = nil
     ) throws -> String {
-        let value: CFString = try read(objectID, address, as: CFString.self, context: context)
-        return value as String
+        var value: Unmanaged<CFString>?
+        var address = address
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        try withUnsafeMutablePointer(to: &value) { pointer in
+            try AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, pointer)
+                .orThrow("AudioObjectGetPropertyData", context)
+        }
+        guard let unmanaged = value else {
+            throw CoreAudioError(
+                operation: "AudioObjectGetPropertyData",
+                status: kAudioHardwareUnspecifiedError,
+                context: context
+            )
+        }
+        return unmanaged.takeRetainedValue() as String
     }
 
     /// Read a variable-size property as an array of `T`.
@@ -63,15 +87,19 @@ enum AudioProperty {
         try AudioObjectGetPropertyDataSize(objectID, &address, 0, nil, &size)
             .orThrow("AudioObjectGetPropertyDataSize", context)
 
-        let count = Int(size) / MemoryLayout<T>.size
+        let elementStride = MemoryLayout<T>.stride
+        guard elementStride > 0 else { return [] }
+        let count = Int(size) / elementStride
         guard count > 0 else { return [] }
 
-        let buffer = UnsafeMutablePointer<T>.allocate(capacity: count)
-        defer { buffer.deallocate() }
-
-        try AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, buffer)
-            .orThrow("AudioObjectGetPropertyData", context)
-        return Array(UnsafeBufferPointer(start: buffer, count: count))
+        return try Array<T>(unsafeUninitializedCapacity: count) { buffer, initializedCount in
+            initializedCount = 0
+            guard let base = buffer.baseAddress else { return }
+            var readSize = UInt32(count * elementStride)
+            try AudioObjectGetPropertyData(objectID, &address, 0, nil, &readSize, base)
+                .orThrow("AudioObjectGetPropertyData", context)
+            initializedCount = min(count, Int(readSize) / elementStride)
+        }
     }
 
     /// Total channel count across every stream in `scope`.
@@ -87,20 +115,22 @@ enum AudioProperty {
         var size: UInt32 = 0
         try AudioObjectGetPropertyDataSize(objectID, &address, 0, nil, &size)
             .orThrow("AudioObjectGetPropertyDataSize", context)
-        guard size > 0 else { return 0 }
+        guard size >= UInt32(MemoryLayout<AudioBufferList>.size) else { return 0 }
 
-        let raw = UnsafeMutableRawPointer.allocate(
+        return try withUnsafeTemporaryAllocation(
             byteCount: Int(size),
             alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { raw.deallocate() }
+        ) { raw in
+            guard let base = raw.baseAddress else { return 0 }
+            var readSize = size
+            try AudioObjectGetPropertyData(objectID, &address, 0, nil, &readSize, base)
+                .orThrow("AudioObjectGetPropertyData", context)
+            guard readSize >= UInt32(MemoryLayout<AudioBufferList>.size) else { return 0 }
 
-        try AudioObjectGetPropertyData(objectID, &address, 0, nil, &size, raw)
-            .orThrow("AudioObjectGetPropertyData", context)
-
-        let list = UnsafeMutableAudioBufferListPointer(
-            raw.assumingMemoryBound(to: AudioBufferList.self)
-        )
-        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+            let list = UnsafeMutableAudioBufferListPointer(
+                base.assumingMemoryBound(to: AudioBufferList.self)
+            )
+            return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+        }
     }
 }

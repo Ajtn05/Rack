@@ -1,5 +1,6 @@
 import CoreAudio
 import Darwin
+import Foundation
 
 /// Headphone stereo crossfeed: bleeds a treble-rolled-off copy of each
 /// channel into its opposite, the classic fix for hard-panned recordings
@@ -27,6 +28,28 @@ public enum Crossfeed {
     /// a full 1:1 blend — crossfeed is meant to be subtle, and a stronger
     /// blend collapses the image rather than merely softening it.
     static let maximumBlendGain: Double = 0.4
+
+    // Off the audio thread only. All cache access is covered by this lock.
+    fileprivate static let shelfCache = ShelfCache()
+
+    fileprivate final class ShelfCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var coefficientsByRate: [Double: BiquadCoefficients] = [:]
+
+        func coefficients(for sampleRate: Double) -> BiquadCoefficients {
+            guard sampleRate.isFinite, sampleRate > 0 else { return .identity }
+            lock.lock()
+            defer { lock.unlock() }
+            if let coefficients = coefficientsByRate[sampleRate] { return coefficients }
+            let coefficients = BiquadCoefficients.highShelf(
+                frequency: Crossfeed.shelfFrequency,
+                gainDecibels: Crossfeed.shelfCutDecibels,
+                sampleRate: sampleRate
+            )
+            coefficientsByRate[sampleRate] = coefficients
+            return coefficients
+        }
+    }
 }
 
 // MARK: - Compiled coefficients
@@ -57,11 +80,7 @@ struct CrossfeedCoefficients {
         sampleRate: Double
     ) -> CrossfeedCoefficients {
         var coefficients = CrossfeedCoefficients()
-        coefficients.filter = .highShelf(
-            frequency: Crossfeed.shelfFrequency,
-            gainDecibels: Crossfeed.shelfCutDecibels,
-            sampleRate: sampleRate
-        )
+        coefficients.filter = Crossfeed.shelfCache.coefficients(for: sampleRate)
         let clampedAmount = min(max(amount, Crossfeed.amountRange.lowerBound), Crossfeed.amountRange.upperBound)
         let blendGain = isEnabled ? clampedAmount * Crossfeed.maximumBlendGain : 0
         coefficients.blendGain = Float(blendGain)

@@ -80,6 +80,30 @@ public enum AudioDevices {
         return id
     }
 
+    /// Translate a device UID into its live Core Audio object ID without
+    /// scanning the full device list.
+    static func device(forUID uid: String) -> AudioDeviceID? {
+        var address = AudioProperty.address(kAudioHardwarePropertyTranslateUIDToDevice)
+        var cfUID: CFString = uid as CFString
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+
+        let status = withUnsafePointer(to: &cfUID) { qualifier in
+            AudioObjectGetPropertyData(
+                systemObject,
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                qualifier,
+                &size,
+                &deviceID
+            )
+        }
+        guard status == noErr, deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+            return nil
+        }
+        return deviceID
+    }
+
     /// The input device a `MicMonitor` selection resolves to: the one whose
     /// UID matches, or the system default when nothing is named.
     ///
@@ -91,7 +115,12 @@ public enum AudioDevices {
     /// until the interface is plugged back in.
     static func inputDevice(uid: String?) -> AudioObjectID? {
         guard let uid else { return try? defaultInputDevice() }
-        return inputDevices().first { $0.uid == uid }?.objectID
+        guard !uid.hasPrefix(rackAggregateUIDPrefix),
+              let id = device(forUID: uid),
+              let channels = try? inputChannelCount(of: id), channels > 0,
+              !isRackLoop(uid: uid, subDeviceUIDs: aggregateSubDeviceUIDs(of: id))
+        else { return nil }
+        return id
     }
 
     /// The device the system currently reads microphone input from.
@@ -154,12 +183,25 @@ public enum AudioDevices {
         )
     }
 
+    /// Enumerate output and input devices in a single pass over
+    /// `kAudioHardwarePropertyDevices`.
+    public static func allDevices() -> (outputs: [OutputDeviceInfo], inputs: [InputDeviceInfo]) {
+        scanDevices(includeOutputs: true, includeInputs: true)
+    }
+
     /// Every device that can play audio.
     ///
     /// Filtered on having output channels, because the device list also
     /// contains input-only hardware and the aggregate devices other
     /// applications have built.
     public static func outputDevices() -> [OutputDeviceInfo] {
+        scanDevices(includeOutputs: true, includeInputs: false).outputs
+    }
+
+    private static func scanDevices(
+        includeOutputs: Bool,
+        includeInputs: Bool
+    ) -> (outputs: [OutputDeviceInfo], inputs: [InputDeviceInfo]) {
         let ids: [AudioObjectID]
         do {
             ids = try AudioProperty.readArray(
@@ -169,14 +211,21 @@ public enum AudioDevices {
                 context: "listing audio devices"
             )
         } catch {
-            return []
+            return ([], [])
         }
 
-        return ids.compactMap { id in
-            guard let channels = try? outputChannelCount(of: id), channels > 0,
-                  let uid = try? uid(of: id),
-                  let name = try? name(of: id)
-            else { return nil }
+        var outputs: [OutputDeviceInfo] = []
+        var inputs: [InputDeviceInfo] = []
+
+        for id in ids {
+            guard let uid = try? uid(of: id) else { continue }
+            // Short-circuit Rack's own aggregate before querying sub-device
+            // membership, channel counts, name, or sample rate.
+            if uid.hasPrefix(rackAggregateUIDPrefix) { continue }
+
+            let outChannels = includeOutputs ? ((try? outputChannelCount(of: id)) ?? 0) : 0
+            let inChannels = includeInputs ? ((try? inputChannelCount(of: id)) ?? 0) : 0
+            guard outChannels > 0 || inChannels > 0 else { continue }
 
             // Two ways a device can lead back to us: it *is* our aggregate —
             // a stale one from a previous run could linger — or it is a
@@ -186,16 +235,36 @@ public enum AudioDevices {
             // membership rather than by name, because nothing about the
             // containing device's own name or UID says so.
             guard !isRackLoop(uid: uid, subDeviceUIDs: aggregateSubDeviceUIDs(of: id))
-            else { return nil }
+            else { continue }
 
-            return OutputDeviceInfo(
-                objectID: id,
-                uid: uid,
-                name: name,
-                channelCount: channels,
-                sampleRate: (try? nominalSampleRate(of: id)) ?? 0
-            )
+            guard let name = try? name(of: id) else { continue }
+            let sampleRate = (try? nominalSampleRate(of: id)) ?? 0
+
+            if outChannels > 0 {
+                outputs.append(
+                    OutputDeviceInfo(
+                        objectID: id,
+                        uid: uid,
+                        name: name,
+                        channelCount: outChannels,
+                        sampleRate: sampleRate
+                    )
+                )
+            }
+            if inChannels > 0 {
+                inputs.append(
+                    InputDeviceInfo(
+                        objectID: id,
+                        uid: uid,
+                        name: name,
+                        channelCount: inChannels,
+                        sampleRate: sampleRate
+                    )
+                )
+            }
         }
+
+        return (outputs, inputs)
     }
 
     /// Whether selecting a device with this UID and this membership would
@@ -221,21 +290,13 @@ public enum AudioDevices {
     /// here without this having to recurse to find it.
     static func aggregateSubDeviceUIDs(of device: AudioObjectID) -> [String] {
         var address = AudioProperty.address(kAudioAggregateDevicePropertyFullSubDeviceList)
-        guard AudioObjectHasProperty(device, &address) else { return [] }
-
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr,
-              size > 0
-        else { return [] }
-
-        var array: CFArray?
-        let status = withUnsafeMutablePointer(to: &array) { pointer -> OSStatus in
+        var value: Unmanaged<CFArray>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFArray>?>.size)
+        let status = withUnsafeMutablePointer(to: &value) { pointer -> OSStatus in
             AudioObjectGetPropertyData(device, &address, 0, nil, &size, pointer)
         }
-        guard status == noErr, let array,
-              let uids = array as? [String]
-        else { return [] }
-        return uids
+        guard status == noErr, let cfArray = value?.takeRetainedValue() else { return [] }
+        return cfArray as? [String] ?? []
     }
 
     /// Every device that can capture audio — microphones, line inputs, and
@@ -249,35 +310,7 @@ public enum AudioDevices {
     /// back as a source), but the check is kept anyway rather than assumed,
     /// since nothing prevents a future aggregate shape from having one.
     public static func inputDevices() -> [InputDeviceInfo] {
-        let ids: [AudioObjectID]
-        do {
-            ids = try AudioProperty.readArray(
-                systemObject,
-                AudioProperty.address(kAudioHardwarePropertyDevices),
-                of: AudioObjectID.self,
-                context: "listing audio devices"
-            )
-        } catch {
-            return []
-        }
-
-        return ids.compactMap { id in
-            guard let channels = try? inputChannelCount(of: id), channels > 0,
-                  let uid = try? uid(of: id),
-                  let name = try? name(of: id)
-            else { return nil }
-
-            guard !isRackLoop(uid: uid, subDeviceUIDs: aggregateSubDeviceUIDs(of: id))
-            else { return nil }
-
-            return InputDeviceInfo(
-                objectID: id,
-                uid: uid,
-                name: name,
-                channelCount: channels,
-                sampleRate: (try? nominalSampleRate(of: id)) ?? 0
-            )
-        }
+        scanDevices(includeOutputs: false, includeInputs: true).inputs
     }
 
     /// Make a device the system's output.
@@ -320,11 +353,11 @@ public enum AudioDevices {
         of device: AudioObjectID,
         scope: AudioObjectPropertyScope
     ) -> UInt32? {
-        let address = AudioProperty.address(
-            kAudioDevicePropertyDataSource, scope: scope
+        try? AudioProperty.read(
+            device,
+            AudioProperty.address(kAudioDevicePropertyDataSource, scope: scope),
+            as: UInt32.self
         )
-        guard AudioProperty.exists(device, address) else { return nil }
-        return try? AudioProperty.read(device, address, as: UInt32.self)
     }
 
     /// Translate a process ID into the audio object that represents it.

@@ -108,7 +108,8 @@ public struct MicMonitor: Equatable, Sendable, Codable {
     /// difference between the recording indicator being lit and not, and
     /// between spending one of the sixteen stream slots and not.
     public func needsRebuild(comparedTo other: MicMonitor) -> Bool {
-        isEnabled != other.isEnabled
+        guard isEnabled || other.isEnabled else { return false }
+        return isEnabled != other.isEnabled
             || deviceUID != other.deviceUID
             || isFeedbackGuardEnabled != other.isFeedbackGuardEnabled
     }

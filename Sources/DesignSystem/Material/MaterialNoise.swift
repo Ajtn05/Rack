@@ -155,6 +155,10 @@ public enum MaterialTexture {
         guard let made = render(request) else { return nil }
 
         lock.lock()
+        if let existing = cache[request] {
+            lock.unlock()
+            return existing
+        }
         cache[request] = made
         lock.unlock()
         return made
@@ -171,19 +175,22 @@ public enum MaterialTexture {
     private static func render(_ request: MaterialTextureRequest) -> CGImage? {
         let size = tilePixels
         let period = max(Int((Double(size) / max(request.scale, 1)).rounded()), 2)
-        var pixels = [UInt8](repeating: 128, count: size * size)
-
-        for y in 0..<size {
-            for x in 0..<size {
-                let u = Double(x) / request.scale
+        var data = Data(count: size * size)
+        data.withUnsafeMutableBytes { rawBuffer in
+            guard let bytes = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return }
+            for y in 0..<size {
+                let rowOffset = y * size
                 let v = Double(y) / request.scale
-                let n = sample(request, u: u, v: v, period: period)
-                // 0…1 to 0…255, centred so 0.5 lands exactly on 128.
-                pixels[y * size + x] = UInt8(max(0, min(255, (n * 255).rounded())))
+                for x in 0..<size {
+                    let u = Double(x) / request.scale
+                    let n = sample(request, u: u, v: v, period: period)
+                    // 0…1 to 0…255, centred so 0.5 lands exactly on 128.
+                    bytes[rowOffset + x] = UInt8(max(0, min(255, (n * 255).rounded())))
+                }
             }
         }
 
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+        guard let provider = CGDataProvider(data: data as CFData),
               let space = CGColorSpace(name: CGColorSpace.linearGray)
         else { return nil }
 

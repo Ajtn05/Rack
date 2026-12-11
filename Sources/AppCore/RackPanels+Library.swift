@@ -6,18 +6,26 @@ struct ApplicationsPanel: View {
     let engine: EngineController
 
     var body: some View {
+        let rows = engine.appRows
+        let status = engine.status.isRunning
+            ? (rows.isEmpty ? "NOTHING PLAYING" : nil)
+            : engine.status.displayName
+
         RackUnit("Applications", status: status) {
             VStack(alignment: .leading, spacing: engine.theme.metrics.tightSpacing) {
-                if engine.appRows.isEmpty {
+                if rows.isEmpty {
                     Text(placeholder)
                         .font(engine.theme.typography.caption)
                         .foregroundStyle(engine.theme.colors.labelSecondary)
                 } else {
-                    ForEach(engine.appRows) { row in
+                    ForEach(rows) { row in
                         applicationRow(row)
                     }
                 }
             }
+        }
+        .task(id: engine.status.isRunning && engine.isWindowVisible) {
+            await engine.refreshApplicationsIfMonitoringIsSuspended()
         }
     }
 
@@ -28,7 +36,7 @@ struct ApplicationsPanel: View {
             // The icon is what makes a list of applications scannable. Resolved
             // from the running process rather than guessed from the bundle ID.
             Group {
-                if let icon = AppIdentity.icon(forProcessID: row.processID) {
+                if let icon = AppIdentity.icon(forProcessID: row.processID, bundleID: row.bundleID) {
                     icon.resizable().interpolation(.high)
                 } else {
                     // Not every audio process is a windowed app with an icon.
@@ -80,11 +88,6 @@ struct ApplicationsPanel: View {
                 ) { _ in engine.setMuted(!row.isMuted, forApp: row) }
             }
         }
-    }
-
-    private var status: String? {
-        guard engine.status.isRunning else { return engine.status.displayName }
-        return engine.appRows.isEmpty ? "NOTHING PLAYING" : nil
     }
 
     /// A line of explanation where the list would be. An empty box is the one

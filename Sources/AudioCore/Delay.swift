@@ -190,8 +190,15 @@ struct DelayLineState {
     let capacity: Int32
     var length: Int32 = 1
     var writeIndex: Int32 = 0
+    var unwrittenSlots: Int32 = 1
     var dampState: Float = 0
     var feedbackGain: Float = 0
+
+    mutating func silence() {
+        writeIndex = 0
+        unwrittenSlots = length
+        dampState = 0
+    }
 }
 
 /// Realtime. Reads the sample about to be overwritten — `length` samples
@@ -202,6 +209,8 @@ struct DelayLineState {
 /// of it recirculates.
 @inline(__always)
 private func readDelayLine(_ line: inout DelayLineState, dampingCoefficient: Float) -> Float {
+    // Skip the old payload until every active slot has been overwritten.
+    guard line.unwrittenSlots == 0 else { return 0 }
     let delayed = line.buffer[Int(line.writeIndex)]
     line.dampState = (1 - dampingCoefficient) * delayed + dampingCoefficient * line.dampState
     return line.dampState
@@ -210,6 +219,7 @@ private func readDelayLine(_ line: inout DelayLineState, dampingCoefficient: Flo
 @inline(__always)
 private func writeDelayLine(_ line: inout DelayLineState, value: Float) {
     line.buffer[Int(line.writeIndex)] = value
+    if line.unwrittenSlots > 0 { line.unwrittenSlots -= 1 }
     line.writeIndex += 1
     if line.writeIndex >= line.length { line.writeIndex = 0 }
 }
@@ -242,7 +252,10 @@ struct DelayVoiceState: CrossfadeVoice {
             let capacity = Delay.maximumLineSamples()
             let buffer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
             buffer.initialize(repeating: 0, count: capacity)
-            return DelayLineState(buffer: buffer, capacity: Int32(capacity), length: Int32(capacity))
+            return DelayLineState(
+                buffer: buffer, capacity: Int32(capacity),
+                length: Int32(capacity), unwrittenSlots: Int32(capacity)
+            )
         }
         return DelayVoiceState(left: line(), right: line())
     }
@@ -258,9 +271,7 @@ struct DelayVoiceState: CrossfadeVoice {
         func apply(_ line: inout DelayLineState, length: Int32) {
             line.length = min(max(length, 1), line.capacity)
             line.feedbackGain = coefficients.feedbackGain
-            line.writeIndex = 0
-            line.dampState = 0
-            line.buffer.update(repeating: 0, count: Int(line.capacity))
+            line.silence()
         }
         apply(&left, length: coefficients.leftLineSamples)
         apply(&right, length: coefficients.rightLineSamples)
@@ -274,13 +285,8 @@ struct DelayVoiceState: CrossfadeVoice {
     /// switched off, so its repeats build up from silence rather than replaying
     /// stale buffer contents. The same reasoning as `ReverbVoiceState.silence`.
     mutating func silence() {
-        func clear(_ line: inout DelayLineState) {
-            line.writeIndex = 0
-            line.dampState = 0
-            line.buffer.update(repeating: 0, count: Int(line.capacity))
-        }
-        clear(&left)
-        clear(&right)
+        left.silence()
+        right.silence()
     }
 
     /// Realtime. One stereo frame: read each line's tap, then write the dry

@@ -28,6 +28,11 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+// MARK: - Fences
+
+static inline void rack_fence_release(void) { __atomic_thread_fence(__ATOMIC_RELEASE); }
+static inline void rack_fence_acquire(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+
 // MARK: - 64-bit counter
 //
 // Monotonic counters written by the audio thread and read by the UI. Relaxed

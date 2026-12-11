@@ -7,9 +7,10 @@ extension EngineController {
 
     /// Load a preset's settings into the engine.
     public func apply(_ preset: Preset) {
-        activePresetID = preset.id
+        let previous = parameters
+        if activePresetID != preset.id { activePresetID = preset.id }
         update { $0 = preset.parameters }
-        scheduleStateSave()
+        if parameters == previous { noteInteraction() }
     }
 
     public func applyPreset(id: UUID) {
@@ -61,7 +62,7 @@ extension EngineController {
         )
         presets.append(preset)
         activePresetID = preset.id
-        store.save(presets: presets)
+        store.saveAsync(presets: presets)
         scheduleStateSave()
         return preset
     }
@@ -71,7 +72,7 @@ extension EngineController {
         guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
         presets[index].parameters = parameters
         activePresetID = id
-        store.save(presets: presets)
+        store.saveAsync(presets: presets)
         scheduleStateSave()
     }
 
@@ -84,8 +85,8 @@ extension EngineController {
         rules.removeAll { $0.presetID == id }
         if activePresetID == id { activePresetID = nil }
 
-        store.save(presets: presets)
-        if rules.count != removed { store.save(rules: rules) }
+        store.saveAsync(presets: presets)
+        if rules.count != removed { store.saveAsync(rules: rules) }
         scheduleStateSave()
     }
 
@@ -93,18 +94,18 @@ extension EngineController {
 
     public func addRule(_ rule: AutoSwitchRule) {
         rules.append(rule)
-        store.save(rules: rules)
+        store.saveAsync(rules: rules)
     }
 
     public func deleteRule(id: UUID) {
         rules.removeAll { $0.id == id }
-        store.save(rules: rules)
+        store.saveAsync(rules: rules)
     }
 
     public func setRuleEnabled(_ enabled: Bool, id: UUID) {
         guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
         rules[index].isEnabled = enabled
-        store.save(rules: rules)
+        store.saveAsync(rules: rules)
     }
 
     public func moveRule(from source: Int, to destination: Int) {
@@ -113,7 +114,7 @@ extension EngineController {
         else { return }
         let rule = rules.remove(at: source)
         rules.insert(rule, at: min(destination, rules.count))
-        store.save(rules: rules)
+        store.saveAsync(rules: rules)
     }
 
     /// The obvious one-click rule: "when I am on this device, use this preset."

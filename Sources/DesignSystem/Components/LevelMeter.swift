@@ -56,36 +56,42 @@ public struct LevelMeter: View {
     }
 
     private func bar(for channel: Channel) -> some View {
-        GeometryReader { proxy in
-            let width = proxy.size.width
-            ZStack(alignment: .leading) {
-                Rectangle().fill(theme.colors.controlTrack)
+        Canvas(opaque: false) { context, size in
+            guard size.width > 0, size.height > 0 else { return }
 
-                Rectangle()
-                    .fill(
-                        isDimmed
-                            ? theme.colors.controlIdle
-                            : channel.position >= hotThreshold
-                                ? theme.colors.meterHot
-                                : theme.colors.meterNominal
-                    )
-                    .frame(width: width * clamp(channel.position))
+            let corner = theme.chrome.cornerRadius / 2
+            let bounds = CGRect(origin: .zero, size: size)
+            let clipPath = corner > 0
+                ? Path(roundedRect: bounds, cornerRadius: corner)
+                : Path(bounds)
 
-                // Inset by its own width at the top of the scale, or a full
-                // signal puts the tick past the end of the bar.
-                let tickWidth: CGFloat = theme.chrome.borderWidth > 0 ? 2 : 1
-                Rectangle()
-                    .fill(isDimmed ? theme.colors.controlIdle : theme.colors.meterHold)
-                    .frame(width: tickWidth)
-                    .offset(
-                        x: min(
-                            max(0, width * clamp(channel.hold) - tickWidth / 2),
-                            max(0, width - tickWidth)
-                        )
-                    )
-                    .opacity(channel.hold > 0 ? 1 : 0)
+            context.clip(to: clipPath)
+            context.fill(Path(bounds), with: .color(theme.colors.controlTrack))
+
+            let fillWidth = size.width * clamp(channel.position)
+            if fillWidth > 0 {
+                let fillColor = isDimmed
+                    ? theme.colors.controlIdle
+                    : (channel.position >= hotThreshold ? theme.colors.meterHot : theme.colors.meterNominal)
+                context.fill(
+                    Path(CGRect(x: 0, y: 0, width: fillWidth, height: size.height)),
+                    with: .color(fillColor)
+                )
             }
-            .clipShape(RoundedRectangle(cornerRadius: theme.chrome.cornerRadius / 2))
+
+            // Inset by its own width at the top of the scale, or a full
+            // signal puts the tick past the end of the bar.
+            if channel.hold > 0 {
+                let tickWidth: CGFloat = theme.chrome.borderWidth > 0 ? 2 : 1
+                let tickX = min(
+                    max(0, size.width * clamp(channel.hold) - tickWidth / 2),
+                    max(0, size.width - tickWidth)
+                )
+                context.fill(
+                    Path(CGRect(x: tickX, y: 0, width: tickWidth, height: size.height)),
+                    with: .color(isDimmed ? theme.colors.controlIdle : theme.colors.meterHold)
+                )
+            }
         }
         .frame(height: theme.metrics.meterHeight)
         // No implicit animation. The ballistics upstream are the only

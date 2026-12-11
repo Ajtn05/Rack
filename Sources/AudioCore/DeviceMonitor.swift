@@ -34,16 +34,64 @@ final class DeviceMonitor: @unchecked Sendable {
         /// The device we are attached to changed its sample rate underneath
         /// us, which makes every filter coefficient wrong.
         case sampleRateChanged
+
+        /// The output device's data source changed (for example, headphones
+        /// plugged into or unplugged from the headphone jack), which changes
+        /// loudspeaker feedback risk.
+        case dataSourceChanged
+
+        /// Core Audio's process object list changed.
+        case processListChanged
+    }
+
+    private final class Revisions: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hardware: UInt64 = 0
+        private var process: UInt64 = 0
+
+        var hardwareRevision: UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return hardware
+        }
+
+        var processRevision: UInt64 {
+            lock.lock()
+            defer { lock.unlock() }
+            return process
+        }
+
+        func bumpHardware() {
+            lock.lock()
+            hardware &+= 1
+            lock.unlock()
+        }
+
+        func bumpProcess() {
+            lock.lock()
+            process &+= 1
+            lock.unlock()
+        }
     }
 
     let events: AsyncStream<Event>
     private let continuation: AsyncStream<Event>.Continuation
+    private let revisions = Revisions()
+
+    /// Monotonic counter incremented on every hardware, device, sample-rate, or
+    /// output data-source change notification.
+    var hardwareRevision: UInt64 { revisions.hardwareRevision }
+
+    /// Monotonic counter incremented on every `kAudioHardwarePropertyProcessObjectList`
+    /// notification.
+    var processRevision: UInt64 { revisions.processRevision }
 
     /// Serial, and deliberately not the main queue: these fire during device
     /// transitions when the main thread may be busy, and ordering matters more
     /// than latency.
     private let queue = DispatchQueue(label: "dev.rack.device-monitor")
 
+    private let listenerLock = NSLock()
     private var systemListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var deviceListeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var watchedDevice: AudioObjectID?
@@ -63,12 +111,18 @@ final class DeviceMonitor: @unchecked Sendable {
 
     // MARK: - System-wide
 
-    /// Begin watching the default output device, the default input device, and
-    /// the device list.
+    /// Begin watching the default output device, the default input device, the
+    /// device list, and the process object list.
     func start() {
+        listenerLock.lock()
+        let alreadyStarted = !systemListeners.isEmpty
+        listenerLock.unlock()
+        guard !alreadyStarted else { return }
+
         addSystemListener(kAudioHardwarePropertyDefaultOutputDevice, emitting: .defaultOutputDeviceChanged)
         addSystemListener(kAudioHardwarePropertyDefaultInputDevice, emitting: .defaultInputDeviceChanged)
         addSystemListener(kAudioHardwarePropertyDevices, emitting: .deviceListChanged)
+        addSystemListener(kAudioHardwarePropertyProcessObjectList, emitting: .processListChanged)
     }
 
     private func addSystemListener(
@@ -76,57 +130,104 @@ final class DeviceMonitor: @unchecked Sendable {
         emitting event: Event
     ) {
         var address = AudioProperty.address(selector)
-        let continuation = self.continuation
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
-            continuation.yield(event)
-        }
+        let block = makeListenerBlock(emitting: event)
         let status = AudioObjectAddPropertyListenerBlock(
             AudioDevices.systemObject, &address, queue, block
         )
         guard status == noErr else { return }
+        listenerLock.lock()
         systemListeners.append((address, block))
+        listenerLock.unlock()
     }
 
     // MARK: - Per-device
 
-    /// Watch a specific device for a sample rate change.
+    /// Watch a specific device for sample rate and output data source changes.
     ///
     /// Called again with a new device after every rebuild; the previous
-    /// device's listener is removed first, since it may be about to disappear.
+    /// device's listeners are removed first, since it may be about to disappear.
     func watch(device: AudioObjectID) {
         stopWatchingDevice()
         guard device != AudioObjectID(kAudioObjectUnknown) else { return }
 
-        var address = AudioProperty.address(kAudioDevicePropertyNominalSampleRate)
-        let continuation = self.continuation
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
-            continuation.yield(.sampleRateChanged)
+        let installedSampleRate = addDeviceListener(
+            device: device,
+            selector: kAudioDevicePropertyNominalSampleRate,
+            emitting: .sampleRateChanged
+        )
+        let installedDataSource = addDeviceListener(
+            device: device,
+            selector: kAudioDevicePropertyDataSource,
+            scope: kAudioObjectPropertyScopeOutput,
+            emitting: .dataSourceChanged
+        )
+        if installedSampleRate || installedDataSource {
+            listenerLock.lock()
+            watchedDevice = device
+            listenerLock.unlock()
         }
-        let status = AudioObjectAddPropertyListenerBlock(device, &address, queue, block)
-        guard status == noErr else { return }
+    }
 
+    @discardableResult
+    private func addDeviceListener(
+        device: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        emitting event: Event
+    ) -> Bool {
+        var address = AudioProperty.address(selector, scope: scope)
+        let block = makeListenerBlock(emitting: event)
+        let status = AudioObjectAddPropertyListenerBlock(device, &address, queue, block)
+        guard status == noErr else { return false }
+
+        listenerLock.lock()
         deviceListeners.append((device, address, block))
-        watchedDevice = device
+        listenerLock.unlock()
+        return true
+    }
+
+    private func makeListenerBlock(emitting event: Event) -> AudioObjectPropertyListenerBlock {
+        let continuation = self.continuation
+        let revisions = self.revisions
+        if event == .processListChanged {
+            return { _, _ in
+                AudioProcesses.invalidateMetadataCache()
+                revisions.bumpProcess()
+                continuation.yield(.processListChanged)
+            }
+        }
+        return { _, _ in
+            revisions.bumpHardware()
+            continuation.yield(event)
+        }
     }
 
     func stopWatchingDevice() {
-        for (device, address, block) in deviceListeners {
+        listenerLock.lock()
+        let listeners = deviceListeners
+        deviceListeners.removeAll()
+        watchedDevice = nil
+        listenerLock.unlock()
+
+        for (device, address, block) in listeners {
             var address = address
             AudioObjectRemovePropertyListenerBlock(device, &address, queue, block)
         }
-        deviceListeners.removeAll()
-        watchedDevice = nil
     }
 
     func stopAll() {
         stopWatchingDevice()
-        for (address, block) in systemListeners {
+        listenerLock.lock()
+        let listeners = systemListeners
+        systemListeners.removeAll()
+        listenerLock.unlock()
+
+        for (address, block) in listeners {
             var address = address
             AudioObjectRemovePropertyListenerBlock(
                 AudioDevices.systemObject, &address, queue, block
             )
         }
-        systemListeners.removeAll()
     }
 }
 

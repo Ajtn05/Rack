@@ -13,7 +13,7 @@ import RackRealtime
 ///
 /// The gain curve runs in the log (dB) domain, the way every real
 /// compressor's does — a ratio is a slope in dB, not a linear one — which
-/// means a `log10f`/`powf` per sample. That is a real cost next to the
+/// uses `log10f`/`powf` on samples that need compression. That is a real cost next to the
 /// multiply-only stages elsewhere in this chain, but it is not an
 /// allocation, a lock or anything else `AUDIO.md` actually forbids, and
 /// there is no way to compute a compression curve honestly without it.
@@ -41,10 +41,10 @@ public enum Compressor {
     /// Gain reduction below this, in dB, is treated as none at all — the point
     /// at which `rackProcessCompressor` snaps its released envelope to zero and
     /// stops running once the unit is otherwise a no-op. Far below audibility
-    /// (a 0.0001 dB gain step), and below the resolution of the reduction
+    /// (a 0.00001 dB gain step), and below the resolution of the reduction
     /// meter, so nothing downstream can tell the snap from the asymptote it
     /// replaces.
-    static let reductionSilenceThreshold: Float = 1e-4
+    static let reductionSilenceThreshold: Float = 1e-5
 
     /// One-pole coefficient for an attack or a release time — the same
     /// exponential-ramp shape `DSPRenderState.smoothingCoefficient` and
@@ -70,6 +70,9 @@ struct CompressorCoefficients {
     /// path needs no separate bypass branch" trick `ReverbCoefficients` and
     /// `DelayCoefficients` already use for their own `isEnabled`.
     var ratio: Float = 1
+    var slope: Float = 0
+    var lowerKneeLinear: Float = 0
+    var constantMakeupGain: Float = 1
 
     var attackCoefficient: Float = 1
     var releaseCoefficient: Float = 1
@@ -90,13 +93,19 @@ struct CompressorCoefficients {
         sampleRate: Double
     ) -> CompressorCoefficients {
         var coefficients = CompressorCoefficients()
-        coefficients.thresholdDecibels = Float(
-            min(max(thresholdDecibels, Compressor.thresholdRangeDecibels.lowerBound),
-                Compressor.thresholdRangeDecibels.upperBound)
+        let threshold = min(
+            max(thresholdDecibels, Compressor.thresholdRangeDecibels.lowerBound),
+            Compressor.thresholdRangeDecibels.upperBound
         )
-        coefficients.ratio = isEnabled
-            ? Float(min(max(ratio, Compressor.ratioRange.lowerBound), Compressor.ratioRange.upperBound))
+        let ratio = isEnabled
+            ? min(max(ratio, Compressor.ratioRange.lowerBound), Compressor.ratioRange.upperBound)
             : 1
+        coefficients.thresholdDecibels = Float(threshold)
+        coefficients.ratio = Float(ratio)
+        coefficients.slope = ratio > 1.0001 ? Float(1 - 1 / ratio) : 0
+        // Leave room for the rounding in the Float detector near the knee.
+        let lowerKnee = threshold - Double(Compressor.kneeDecibels) / 2 - 0.05
+        coefficients.lowerKneeLinear = Float(pow(10, lowerKnee / 20))
         coefficients.attackCoefficient = Compressor.timeCoefficient(
             milliseconds: min(max(attackMilliseconds, Compressor.attackRangeMilliseconds.lowerBound),
                                Compressor.attackRangeMilliseconds.upperBound),
@@ -107,9 +116,9 @@ struct CompressorCoefficients {
                                Compressor.releaseRangeMilliseconds.upperBound),
             sampleRate: sampleRate
         )
-        coefficients.makeupDecibels = isEnabled
-            ? Float(min(max(makeupDecibels, 0), Compressor.makeupRangeDecibels.upperBound))
-            : 0
+        let makeup = isEnabled ? min(max(makeupDecibels, 0), Compressor.makeupRangeDecibels.upperBound) : 0
+        coefficients.makeupDecibels = Float(makeup)
+        coefficients.constantMakeupGain = Float(pow(10, makeup / 20))
         return coefficients
     }
 }
@@ -136,7 +145,8 @@ func rackCompressorTargetReduction(
 ) -> Float {
     let knee = Compressor.kneeDecibels
     let overshoot = detectorDecibels - coefficients.thresholdDecibels
-    let slope = 1 - 1 / coefficients.ratio
+    let slope = coefficients.slope
+    guard slope != 0 else { return 0 }
 
     if 2 * overshoot < -knee {
         return 0
@@ -165,54 +175,56 @@ func rackProcessCompressor(
 ) {
     let coefficients = block.pointee.compressor
 
-    // A compressor that can produce no reduction and adds no makeup does
-    // nothing — whether because the user switched it off (compiled to ratio 1,
-    // makeup 0) or dialled the ratio to unity by hand. Once its envelope has
-    // released to silence there is nothing left to smooth, so the pass skips
-    // the per-sample `log10f`/`powf` rather than spending them to multiply by
-    // one — the same "disabled is genuinely no work" guarantee saturation and
-    // crossfeed keep. The remnant is snapped to exact zero on the way in (a
-    // sub-0.0001 dB step, inaudible) so the skipped pass is a true
-    // bit-transparent no-op, and the reduction meter is left reading zero.
-    if coefficients.ratio == 1, coefficients.makeupDecibels == 0,
-       context.pointee.compressorEnvelopeDb <= Compressor.reductionSilenceThreshold {
-        if context.pointee.compressorEnvelopeDb != 0 {
+    // At unity ratio, an envelope that has already released needs only
+    // the constant makeup gain. Unity makeup leaves the samples untouched.
+    var envelope = context.pointee.compressorEnvelopeDb
+    if coefficients.slope == 0, envelope <= Compressor.reductionSilenceThreshold {
+        if envelope != 0 {
             context.pointee.compressorEnvelopeDb = 0
-            rack_u32_store(&context.pointee.compressorReductionBits, Float(0).bitPattern)
+            rack_u32_store(&context.pointee.compressorReductionBits, 0)
+        }
+        let gain = coefficients.constantMakeupGain
+        if gain != 1 {
+            rackWalkStereoPairs(buffers: buffers) { left, right in
+                left *= gain
+                right *= gain
+            }
         }
         return
     }
 
     @inline(__always)
     func mix(left: inout Float, right: inout Float) {
-        // Stereo-linked: one detector for both channels, so gain reduction
-        // never pulls the image apart — see the type's own doc comment.
-        let detector = max(abs(left), abs(right))
-        let detectorDecibels = detector > Compressor.linearFloor
-            ? 20 * log10f(detector)
-            : Compressor.floorDecibels
+        var target: Float = 0
+        if coefficients.slope != 0 {
+            // Stereo-linked: both channels use the same reduction. Below
+            // the conservative knee bound the exact dB curve is already zero.
+            let detector = max(abs(left), abs(right))
+            if detector > coefficients.lowerKneeLinear {
+                let decibels = detector > Compressor.linearFloor
+                    ? 20 * log10f(detector)
+                    : Compressor.floorDecibels
+                target = rackCompressorTargetReduction(detectorDecibels: decibels, coefficients: coefficients)
+            }
+        }
 
-        let target = rackCompressorTargetReduction(
-            detectorDecibels: detectorDecibels, coefficients: coefficients
-        )
-        // Louder calls for *more* reduction, chased at the attack rate;
-        // anything else is the reduction relaxing, chased at the release
-        // rate — attack and release are properties of the gain-reduction
-        // signal, not of the raw level.
-        let coefficient = target > context.pointee.compressorEnvelopeDb
-            ? coefficients.attackCoefficient
-            : coefficients.releaseCoefficient
-        context.pointee.compressorEnvelopeDb = rackSmooth(
-            context.pointee.compressorEnvelopeDb, toward: target, coefficient: coefficient
-        )
+        // Attack and release follow the reduction signal, not the raw level.
+        if target != envelope {
+            let coefficient = target > envelope ? coefficients.attackCoefficient : coefficients.releaseCoefficient
+            envelope = rackSmooth(envelope, toward: target, coefficient: coefficient)
+            if target == 0, envelope < Compressor.reductionSilenceThreshold { envelope = 0 }
+        }
 
-        let gain = powf(
-            10, (coefficients.makeupDecibels - context.pointee.compressorEnvelopeDb) / 20
-        )
-        left *= gain
-        right *= gain
+        let gain = envelope == 0
+            ? coefficients.constantMakeupGain
+            : powf(10, (coefficients.makeupDecibels - envelope) / 20)
+        if gain != 1 {
+            left *= gain
+            right *= gain
+        }
     }
 
     rackWalkStereoPairs(buffers: buffers, mix)
-    rack_u32_store(&context.pointee.compressorReductionBits, context.pointee.compressorEnvelopeDb.bitPattern)
+    context.pointee.compressorEnvelopeDb = envelope
+    rack_u32_store(&context.pointee.compressorReductionBits, envelope.bitPattern)
 }

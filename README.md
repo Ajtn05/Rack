@@ -65,8 +65,8 @@ The app also includes application mixing, input, output, and preset panels.*
 
 ## Get Rack
 
-The first release is being prepared. When published, download
-`Rack-0.0.2-macOS-universal-preview.zip` from this repository's **Releases** page.
+Download the latest preview ZIP from the
+[Releases page](https://github.com/Ajtn05/Rack/releases).
 The universal app contains both Apple silicon and Intel binaries.
 
 1. Extract the ZIP and move **Rack.app** to **Applications**.

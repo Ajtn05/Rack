@@ -87,7 +87,7 @@ extension EnvironmentValues {
 /// Whether that reads as a bolted-in box or as a region of one continuous
 /// surface is `chrome.panelStyle`, not something a screen decides. Screens say
 /// *what* is grouped; the theme says how a group looks.
-public struct RackUnit<Content: View>: View {
+public struct RackUnit<Accessory: View, Content: View>: View {
     @Environment(\.theme) private var theme
     @Environment(\.rackUnitDragPayload) private var dragPayload
     @Environment(\.rackUnitWidthToggle) private var widthToggle
@@ -95,21 +95,10 @@ public struct RackUnit<Content: View>: View {
 
     private let title: String
     private let status: String?
-    private let accessory: AnyView?
+    private let accessory: Accessory?
     private let content: Content
 
     public init(
-        _ title: String,
-        status: String? = nil,
-        @ViewBuilder content: () -> Content
-    ) {
-        self.title = title
-        self.status = status
-        self.accessory = nil
-        self.content = content()
-    }
-
-    public init<Accessory: View>(
         _ title: String,
         status: String? = nil,
         @ViewBuilder accessory: () -> Accessory,
@@ -117,7 +106,7 @@ public struct RackUnit<Content: View>: View {
     ) {
         self.title = title
         self.status = status
-        self.accessory = AnyView(accessory())
+        self.accessory = accessory()
         self.content = content()
     }
 
@@ -428,6 +417,19 @@ public struct RackUnit<Content: View>: View {
 
     private var reliefShadowRadius: CGFloat {
         theme.metrics.panelPadding * (theme.chrome.isLight ? 0.15 : 0.25)
+    }
+}
+
+public extension RackUnit where Accessory == EmptyView {
+    init(
+        _ title: String,
+        status: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.title = title
+        self.status = status
+        self.accessory = nil
+        self.content = content()
     }
 }
 

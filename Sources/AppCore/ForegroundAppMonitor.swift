@@ -10,6 +10,7 @@ import Foundation
 @MainActor
 final class ForegroundAppMonitor {
     var onChange: ((String?) -> Void)?
+    private var lastBundleID: String?
 
     /// `nonisolated(unsafe)` so `deinit`, which is not main-actor isolated,
     /// can remove the observer. Safe for the usual reason: deinit runs only
@@ -23,6 +24,7 @@ final class ForegroundAppMonitor {
 
     func start() {
         guard observer == nil else { return }
+        lastBundleID = currentBundleID
         observer = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
@@ -32,7 +34,9 @@ final class ForegroundAppMonitor {
                 as? NSRunningApplication
             let bundleID = application?.bundleIdentifier
             MainActor.assumeIsolated {
-                self?.onChange?(bundleID)
+                guard let self, bundleID != self.lastBundleID else { return }
+                self.lastBundleID = bundleID
+                self.onChange?(bundleID)
             }
         }
     }

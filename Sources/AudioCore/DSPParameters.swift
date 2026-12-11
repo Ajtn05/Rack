@@ -263,13 +263,14 @@ public struct DSPParameters: Equatable, Sendable, Codable {
         )
         copy.volume = min(max(volume, 0), 1)
 
-        var gains = bandGains.map { Self.clamp($0, to: EQBank.maximumGainDecibels) }
-        if gains.count < EQBank.bandCount {
-            gains += Array(repeating: 0, count: EQBank.bandCount - gains.count)
-        } else if gains.count > EQBank.bandCount {
-            gains = Array(gains.prefix(EQBank.bandCount))
+        let bandLimit = EQBank.maximumGainDecibels
+        if bandGains.count != EQBank.bandCount || !bandGains.allSatisfy({ abs($0) <= bandLimit }) {
+            var gains = bandGains.prefix(EQBank.bandCount).map { Self.clamp($0, to: bandLimit) }
+            if gains.count < EQBank.bandCount {
+                gains += Array(repeating: 0, count: EQBank.bandCount - gains.count)
+            }
+            copy.bandGains = gains
         }
-        copy.bandGains = gains
         return copy
     }
 
@@ -396,9 +397,7 @@ public struct DSPParameters: Equatable, Sendable, Codable {
     /// How far the volume control has pulled the signal down, in dB, capped at
     /// the point of full compensation.
     public var volumeAttenuationDecibels: Double {
-        let gain = volumeGain
-        guard gain > 0 else { return Self.boostFullCompensationDecibels }
-        return min(-20 * log10(gain), Self.boostFullCompensationDecibels)
+        min(-volumeDecibels, Self.boostFullCompensationDecibels)
     }
 
     /// 0 at full volume, 1 once attenuation reaches the compensation point.

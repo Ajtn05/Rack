@@ -1,4 +1,5 @@
 import Darwin
+import Foundation
 
 /// The combined magnitude response of the whole signal chain.
 ///
@@ -39,6 +40,7 @@ public struct FrequencyResponse: Equatable, Sendable {
     /// the same parameters. Not public: outside AudioCore a response is a
     /// curve, and a caller that wants coefficients wants `DSPChain`.
     let sections: [BiquadCoefficients]
+    private let activeSections: [BiquadCoefficients]
 
     /// Used when there is no running engine to ask for a rate.
     ///
@@ -58,12 +60,24 @@ public struct FrequencyResponse: Equatable, Sendable {
         parameters: DSPParameters,
         sampleRate: Double = FrequencyResponse.nominalSampleRate
     ) {
-        let rate = sampleRate > 0 ? sampleRate : Self.nominalSampleRate
-        let parameters = parameters.normalised()
+        self.init(normalised: parameters.normalised(), sampleRate: sampleRate)
+    }
 
-        self.sampleRate = rate
-        self.offsetDecibels = parameters.preampDecibels
-        self.sections = DSPChain.sections(for: parameters, sampleRate: rate)
+    init(normalised parameters: DSPParameters, sampleRate: Double) {
+        let rate = sampleRate.isFinite && sampleRate > 0 ? sampleRate : Self.nominalSampleRate
+        self.init(
+            sections: DSPChain.sections(forNormalised: parameters, sampleRate: rate),
+            offsetDecibels: parameters.preampDecibels,
+            sampleRate: rate
+        )
+    }
+
+    /// Reuse previously designed sections when only part of the EQ changed.
+    init(sections: [BiquadCoefficients], offsetDecibels: Double, sampleRate: Double) {
+        self.sampleRate = sampleRate
+        self.offsetDecibels = offsetDecibels
+        self.sections = sections
+        activeSections = sections.filter { $0 != .identity }
     }
 
     /// Magnitude at each frequency, in decibels. One output per input, in order.
@@ -71,47 +85,74 @@ public struct FrequencyResponse: Equatable, Sendable {
     /// Sections cascade, so their decibel responses add — which is the whole
     /// reason a graphic equalizer can be drawn as a single line at all.
     public func magnitudeResponse(at frequencies: [Double]) -> [Double] {
-        // Evaluating at or above Nyquist asks the transfer function about a
-        // frequency the filters were not designed in; the curve wanders instead
-        // of ending. Pinning to just below it makes the top of the plot flatten
-        // out, which is what a band-limited system actually does.
-        let ceiling = sampleRate / 2 * 0.999
+        guard !activeSections.isEmpty else {
+            return Array(repeating: offsetDecibels, count: frequencies.count)
+        }
+        if frequencies == Self.peakSweepFrequencies {
+            return Self.sweepCache.table(for: sampleRate).map(decibels(at:))
+        }
+        return frequencies.map { decibels(at: Trig(frequency: $0, sampleRate: sampleRate)) }
+    }
 
-        return frequencies.map { frequency in
-            let bounded = min(max(frequency, 0), ceiling)
-            let w = 2 * .pi * bounded / sampleRate
+    private func decibels(at trig: Trig) -> Double {
+        let squared = squaredMagnitude(at: trig)
+        guard squared > 0 else { return Self.floorDecibels }
+        let decibels = offsetDecibels + 10 * log10(squared)
+        return decibels.isFinite ? decibels : Self.floorDecibels
+    }
 
-            // Computed once per frequency and shared across every section.
-            let cos1 = cos(w), cos2 = cos(2 * w)
-            let sin1 = sin(w), sin2 = sin(2 * w)
+    private func squaredMagnitude(at trig: Trig) -> Double {
+        // Squared magnitudes multiply across the cascade. Take a single
+        // logarithm of the combined product and omit the square roots:
+        // 20·log₁₀(∏|H|) = 10·log₁₀(∏|H|²).
+        var product = 1.0
+        for section in activeSections {
+            product *= section.squaredMagnitude(
+                cos1: trig.cos1, cos2: trig.cos2, sin1: trig.sin1, sin2: trig.sin2
+            )
+        }
+        return product
+    }
 
-            // Sections cascade, so their magnitudes *multiply* and only the
-            // combined result needs a logarithm. Taking one per section — which
-            // is what adding decibels term by term does — spends fourteen
-            // `log10` calls and fourteen square roots per point to compute a
-            // number that one of each would give, and this sweep runs on every
-            // frame of a slider drag.
-            //
-            // Squared magnitudes rather than magnitudes, so the square root
-            // goes too: `20·log₁₀(∏|H|) = 10·log₁₀(∏|H|²)`.
-            //
-            // The product cannot overflow: `normalised()` clamps every gain to
-            // ±12 dB, so each section's magnitude lies in [0.25, 4] and each
-            // squared magnitude in [0.0625, 16]. Fourteen of them span
-            // 3.7e-17 to 7.2e16 — the middle of Double's range, nowhere near
-            // either end of it.
-            var squaredProduct = 1.0
-            for section in sections {
-                let squared = section.squaredMagnitude(
-                    cos1: cos1, cos2: cos2, sin1: sin1, sin2: sin2
-                )
-                guard squared > 0 else { return Self.floorDecibels }
-                squaredProduct *= squared
-            }
-            let decibels = offsetDecibels + 10 * log10(squaredProduct)
-            return decibels.isFinite ? decibels : Self.floorDecibels
+    private struct Trig: Sendable {
+        let cos1: Double
+        let cos2: Double
+        let sin1: Double
+        let sin2: Double
+
+        init(frequency: Double, sampleRate: Double) {
+            // Pin just below Nyquist so the curve flattens at the edge of
+            // the design range.
+            let ceiling = sampleRate / 2 * 0.999
+            let w = 2 * .pi * min(max(frequency, 0), ceiling) / sampleRate
+            var sine = 0.0
+            var cosine = 0.0
+            Darwin.__sincos(w, &sine, &cosine)
+            cos1 = cosine
+            cos2 = cosine * cosine - sine * sine
+            sin1 = sine
+            sin2 = 2 * sine * cosine
         }
     }
+
+    /// Only accessed off the audio thread. All dictionary accesses are locked.
+    private final class SweepCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var tables: [Double: [Trig]] = [:]
+
+        func table(for sampleRate: Double) -> [Trig] {
+            lock.lock()
+            defer { lock.unlock() }
+            if let table = tables[sampleRate] { return table }
+            let table = FrequencyResponse.peakSweepFrequencies.map {
+                Trig(frequency: $0, sampleRate: sampleRate)
+            }
+            tables[sampleRate] = table
+            return table
+        }
+    }
+
+    private static let sweepCache = SweepCache()
 
     // MARK: - Headroom
 
@@ -142,10 +183,21 @@ public struct FrequencyResponse: Equatable, Sendable {
     /// or band that reinforces it, can never raise the level leaving the
     /// engine.
     public var maximumGainDecibels: Double {
-        guard let peak = magnitudeResponse(at: Self.peakSweepFrequencies).max() else {
-            return 0
+        guard !activeSections.isEmpty else { return 0 }
+        var maxSquared = 0.0
+        var sawInvalidMagnitude = false
+        for trig in Self.sweepCache.table(for: sampleRate) {
+            let squared = squaredMagnitude(at: trig)
+            if squared > 0, squared.isFinite {
+                maxSquared = max(maxSquared, squared)
+            } else {
+                sawInvalidMagnitude = true
+            }
         }
-        return peak - offsetDecibels
+        let floor = Self.floorDecibels - offsetDecibels
+        guard maxSquared > 0 else { return floor }
+        let peak = 10 * log10(maxSquared)
+        return sawInvalidMagnitude ? max(peak, floor) : peak
     }
 
     /// `headroomCompensationDecibels` for a response already built.
@@ -163,6 +215,20 @@ public struct FrequencyResponse: Equatable, Sendable {
     public func headroomCompensationDecibels(isEnabled: Bool) -> Double {
         guard isEnabled else { return 0 }
         return max(0, maximumGainDecibels)
+    }
+
+    /// Sample the display curve and reuse its peak when it uses the same
+    /// frequencies as the headroom sweep.
+    public func sampleCurveAndHeadroom(
+        frequencies: [Double],
+        isHeadroomEnabled: Bool
+    ) -> (magnitudesDecibels: [Double], headroomDecibels: Double) {
+        let magnitudes = magnitudeResponse(at: frequencies)
+        guard isHeadroomEnabled else { return (magnitudes, 0) }
+        let peak = frequencies == Self.peakSweepFrequencies
+            ? (magnitudes.max() ?? offsetDecibels) - offsetDecibels
+            : maximumGainDecibels
+        return (magnitudes, max(0, peak))
     }
 
     // MARK: - The axis

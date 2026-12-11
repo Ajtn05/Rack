@@ -124,12 +124,15 @@ public enum Reverb {
     public static func hadamardMix(
         _ x0: Float, _ x1: Float, _ x2: Float, _ x3: Float
     ) -> (Float, Float, Float, Float) {
-        let half: Float = 0.5
+        let sum01 = x0 + x1
+        let sum23 = x2 + x3
+        let difference01 = x0 - x1
+        let difference23 = x2 - x3
         return (
-            half * (x0 + x1 + x2 + x3),
-            half * (x0 - x1 + x2 - x3),
-            half * (x0 + x1 - x2 - x3),
-            half * (x0 - x1 - x2 + x3)
+            0.5 * (sum01 + sum23),
+            0.5 * (difference01 + difference23),
+            0.5 * (sum01 - sum23),
+            0.5 * (difference01 - difference23)
         )
     }
 
@@ -183,26 +186,24 @@ struct ReverbCoefficients: CrossfadeCoefficients {
         let rate = min(sampleRate > 0 ? sampleRate : Reverb.maximumSampleRate, Reverb.maximumSampleRate)
         let design = preset.design
 
-        var left: [Int32] = []
-        var right: [Int32] = []
-        var gains: [Float] = []
-        for line in 0..<Reverb.lineCount {
-            let leftSamples = Reverb.lineSamples(
+        func designLine(_ line: Int) -> (left: Int32, right: Int32, gain: Float) {
+            let left = Reverb.lineSamples(
                 forLine: line, roomSize: design.roomSize,
                 isRightChannel: false, sampleRate: rate
             )
-            let rightSamples = Reverb.lineSamples(
+            let right = Reverb.lineSamples(
                 forLine: line, roomSize: design.roomSize,
                 isRightChannel: true, sampleRate: rate
             )
-            left.append(Int32(leftSamples))
-            right.append(Int32(rightSamples))
-            gains.append(
-                Reverb.feedbackGain(
-                    lineSamples: leftSamples, decaySeconds: design.decaySeconds, sampleRate: rate
-                )
+            let gain = Reverb.feedbackGain(
+                lineSamples: left, decaySeconds: design.decaySeconds, sampleRate: rate
             )
+            return (Int32(left), Int32(right), gain)
         }
+        let line0 = designLine(0)
+        let line1 = designLine(1)
+        let line2 = designLine(2)
+        let line3 = designLine(3)
 
         let wet = min(max(wetAmount, 0), 1)
         // Equal-power crossfade, computed here rather than on the audio
@@ -212,9 +213,9 @@ struct ReverbCoefficients: CrossfadeCoefficients {
         let dryGain: Float = isEnabled ? Float(cos(radians)) : 1
 
         var coefficients = ReverbCoefficients()
-        coefficients.lineSamplesLeft = (left[0], left[1], left[2], left[3])
-        coefficients.lineSamplesRight = (right[0], right[1], right[2], right[3])
-        coefficients.feedbackGains = (gains[0], gains[1], gains[2], gains[3])
+        coefficients.lineSamplesLeft = (line0.left, line1.left, line2.left, line3.left)
+        coefficients.lineSamplesRight = (line0.right, line1.right, line2.right, line3.right)
+        coefficients.feedbackGains = (line0.gain, line1.gain, line2.gain, line3.gain)
         coefficients.dampingCoefficient = Float(min(max(design.damping, 0), 1))
         coefficients.preDelaySamples = Int32(
             Reverb.preDelaySamples(milliseconds: design.preDelayMilliseconds, sampleRate: rate)

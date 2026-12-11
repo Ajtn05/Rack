@@ -1,4 +1,3 @@
-import AudioCore
 import DesignSystem
 import SwiftUI
 
@@ -24,72 +23,26 @@ struct AnalyzerPanel: View {
     let engine: EngineController
 
     var body: some View {
-        RackUnit("Analyzer", status: status) {
+        RackUnit("Analyzer", status: engine.isDisplayIdle ? "IDLE" : nil) {
             AnalyzerModeSelector(engine: engine)
         } content: {
             VStack(spacing: engine.theme.metrics.controlSpacing) {
                 VFDPlate {
                     VStack(spacing: engine.theme.metrics.tightSpacing) {
-                        display
+                        AnalyzerDisplayView(engine: engine)
                         Rectangle()
                             .fill(engine.theme.colors.panelBorder)
                             .frame(height: 1)
-                        HStack(spacing: engine.theme.metrics.controlSpacing) {
-                            LevelMeter(
-                                channels: [
-                                    LevelMeter.Channel(
-                                        label: "L",
-                                        position: engine.meterLeft.position,
-                                        hold: engine.meterLeft.holdPosition
-                                    ),
-                                    LevelMeter.Channel(
-                                        label: "R",
-                                        position: engine.meterRight.position,
-                                        hold: engine.meterRight.holdPosition
-                                    )
-                                ],
-                                isDimmed: isMonitorDimmed
-                            )
-                            .frame(maxWidth: .infinity)
-                            .help("Left/right peak level, in dB.")
-
-                            LabelledReadout(
-                                "Peak", Readout(engine.peakDisplay, unit: "dB", characterCount: 6)
-                            )
-                        }
-
-                        HStack(spacing: engine.theme.metrics.controlSpacing) {
-                            PhaseMeter(
-                                position: engine.correlation.position,
-                                isDimmed: isMonitorDimmed
-                            )
-                            .frame(maxWidth: .infinity)
-                            .help(
-                                "Stereo phase correlation. +1 is fully in phase, "
-                                    + "−1 is fully out of phase and will cancel in mono."
-                            )
-
-                            LabelledReadout(
-                                "Phase", Readout(engine.correlationDisplay, characterCount: 6)
-                            )
-                        }
+                        AnalyzerPeakStripView(engine: engine)
+                        AnalyzerPhaseStripView(engine: engine)
                     }
-                    // While idle the plate's monitoring is switched off at the
-                    // source — the poll loop stops and the analyzer's capture
-                    // leaves the IOProc (see `EngineController.enterDisplayIdle`).
-                    // The live content is kept in the layout but hidden, with a
-                    // standby placeholder drawn over it, so nothing reflows when the
-                    // display sleeps and nothing is left frozen mid-swing behind it.
+                    // Preserve the display's layout while the plate is asleep.
                     .opacity(engine.isDisplayIdle ? 0 : 1)
                     .overlay {
-                        if engine.isDisplayIdle { placeholder("STANDBY") }
+                        if engine.isDisplayIdle { AnalyzerPlaceholder(text: "STANDBY") }
                     }
                 }
 
-                // Send the plate to standby by hand, without waiting out the idle
-                // timeout — and, once asleep, wake it again. Lit while the display
-                // is in standby; disabled when the engine is off, since there is
-                // nothing to put to sleep.
                 SelectorRow(
                     items: [
                         SelectorRow.Item(
@@ -104,63 +57,32 @@ struct AnalyzerPanel: View {
             }
         }
     }
+}
 
-    /// Whether the plate is drawn in its idle colour — either because there
-    /// is nothing driving it (the engine is off, or the equalizer is
-    /// bypassed) or because nobody has touched a control for a while. Both
-    /// are the same picture: a display that is telling the truth but is not
-    /// being watched.
-    private var isMonitorDimmed: Bool {
-        engine.isAnalyzerDimmed || engine.isDisplayIdle
-    }
+private struct AnalyzerDisplayView: View {
+    let engine: EngineController
 
-    private var status: String? {
-        engine.isDisplayIdle ? "IDLE" : nil
-    }
+    private static let vuWarningThreshold = VUMeter.position(forDecibels: VUMeter.referenceDecibels)
 
-    /// Where "0 VU" sits on the needle's sweep — everything from there up
-    /// prints in the warning colour, which is what a real VU meter's red zone
-    /// above 0 is.
-    private var vuWarningThreshold: Double {
-        VUMeter.position(forDecibels: VUMeter.referenceDecibels)
-    }
-
-    /// What the plate's main area is showing, above the meter and peak strip.
-    /// Every branch here draws on the `VFDPlate` its caller already
-    /// provided — nothing below draws a plate, a border, or a background of
-    /// its own.
-    @ViewBuilder
-    private var display: some View {
+    var body: some View {
         switch engine.analyzerMode {
         case .spectrum:
-            if engine.spectrumBands.isEmpty {
-                // Nothing has been published yet — the engine is off, or it
-                // has only just started. A blank box reads as a fault; a line
-                // of text reads as a state.
-                placeholder(engine.status.isRunning ? "LISTENING…" : "NO SIGNAL")
-            } else {
-                SpectrumBars(
-                    bands: engine.spectrumBands,
-                    isDimmed: isMonitorDimmed,
-                    drawsPlate: false
-                )
-                .help("Real-time frequency spectrum.")
-            }
+            AnalyzerSpectrumView(engine: engine)
         case .vu:
             HStack(spacing: engine.theme.metrics.controlSpacing) {
                 NeedleMeter(
                     position: engine.vuLeft.position,
-                    warningThreshold: vuWarningThreshold,
+                    warningThreshold: Self.vuWarningThreshold,
                     caption: "L",
-                    isDimmed: isMonitorDimmed
+                    isDimmed: engine.isMonitorDimmed
                 )
                 .frame(maxWidth: .infinity)
                 .help("Average (VU) level, left channel.")
                 NeedleMeter(
                     position: engine.vuRight.position,
-                    warningThreshold: vuWarningThreshold,
+                    warningThreshold: Self.vuWarningThreshold,
                     caption: "R",
-                    isDimmed: isMonitorDimmed
+                    isDimmed: engine.isMonitorDimmed
                 )
                 .frame(maxWidth: .infinity)
                 .help("Average (VU) level, right channel.")
@@ -175,82 +97,138 @@ struct AnalyzerPanel: View {
                     NeedleMeter.Mark(position: 1, label: "HIT")
                 ],
                 caption: "PULSE",
-                isDimmed: isMonitorDimmed
+                isDimmed: engine.isMonitorDimmed
             )
             .frame(maxWidth: .infinity)
             .help("Beat pulse. Snaps on a detected bass onset and decays back down.")
         case .response:
-            // The same component the amplifier draws, on the same axis, so the
-            // two describe the same thing in the same shape.
-            ResponseCurve(
-                points: engine.responseCurve,
-                range: engine.responseRange,
-                gridlines: engine.responseGridlines,
-                rules: engine.responseRules,
-                isDimmed: isMonitorDimmed,
-                isOverlay: true
-            )
-            .help("The equalizer's combined frequency response.")
+            AnalyzerResponseOverlayView(engine: engine, showsScale: true)
+                .help("The equalizer's combined frequency response.")
         case .overlay:
-            if engine.spectrumBands.isEmpty {
-                placeholder(engine.status.isRunning ? "LISTENING…" : "NO SIGNAL")
-            } else {
-                // The bars carry the dB scale; the curve draws only its
-                // trace on top of them, in overlay style. Their vertical
-                // scales genuinely differ — the bars are absolute level, the
-                // curve is relative gain — so this is a shape traced over a
-                // picture, not a second axis. What it answers is "is the
-                // boost landing where the music has anything to boost",
-                // which needs exactly that much and no more.
-                ZStack {
-                    SpectrumBars(
-                        bands: engine.spectrumBands,
-                        isDimmed: isMonitorDimmed,
-                        drawsPlate: false
-                    )
-                    ResponseCurve(
-                        points: engine.responseCurve,
-                        range: engine.responseRange,
-                        isDimmed: isMonitorDimmed,
-                        isOverlay: true
-                    )
-                }
-                .help("The frequency spectrum, with the equalizer's response traced over it.")
-            }
+            AnalyzerSpectrumView(engine: engine, overlaysResponse: true)
         case .goniometer:
-            if engine.goniometerPoints.isEmpty {
-                placeholder(engine.status.isRunning ? "LISTENING…" : "NO SIGNAL")
+            let points = engine.goniometerPoints
+            if points.isEmpty {
+                AnalyzerPlaceholder(text: engine.noSignalText)
             } else {
-                Goniometer(points: engine.goniometerPoints, isDimmed: isMonitorDimmed)
+                Goniometer(points: points, isDimmed: engine.isMonitorDimmed)
                     .help("Stereo image shape. A vertical line is mono; a wide circle is wide stereo.")
             }
         case .oscilloscope:
-            if engine.oscilloscopePoints.isEmpty {
-                placeholder(engine.status.isRunning ? "LISTENING…" : "NO SIGNAL")
+            let points = engine.oscilloscopePoints
+            if points.isEmpty {
+                AnalyzerPlaceholder(text: engine.noSignalText)
             } else {
                 ResponseCurve(
-                    points: engine.oscilloscopePoints,
+                    points: points,
                     range: -1...1,
-                    isDimmed: isMonitorDimmed
+                    isDimmed: engine.isMonitorDimmed,
+                    isOverlay: true
                 )
                 .help("The waveform over the last window of audio.")
             }
         case .off:
-            // Nothing drawn and nothing computed.
-            placeholder("ANALYZER OFF")
+            AnalyzerPlaceholder(text: "ANALYZER OFF")
         }
     }
+}
 
-    /// A dim line where a display would be, at the height one would occupy —
-    /// so switching modes never shuffles the panels below.
-    private func placeholder(_ text: String) -> some View {
-        Text(text)
-            .font(engine.theme.typography.caption)
-            .foregroundStyle(engine.theme.colors.labelSecondary)
-            .frame(
-                maxWidth: .infinity,
-                minHeight: engine.theme.metrics.graphHeight,
-                alignment: .center
+private struct AnalyzerSpectrumView: View {
+    let engine: EngineController
+    var overlaysResponse = false
+
+    var body: some View {
+        let bands = engine.spectrumBands
+        if bands.isEmpty {
+            AnalyzerPlaceholder(text: engine.noSignalText)
+        } else {
+            ZStack {
+                SpectrumBars(bands: bands, isDimmed: engine.isMonitorDimmed, drawsPlate: false)
+                if overlaysResponse {
+                    AnalyzerResponseOverlayView(engine: engine)
+                }
+            }
+            .help(
+                overlaysResponse
+                    ? "The frequency spectrum, with the equalizer's response traced over it."
+                    : "Real-time frequency spectrum."
             )
+        }
     }
+}
+
+private struct AnalyzerResponseOverlayView: View {
+    let engine: EngineController
+    var showsScale = false
+
+    var body: some View {
+        ResponseCurve(
+            points: engine.responseCurve,
+            range: engine.responseRange,
+            gridlines: showsScale ? engine.responseGridlines : [],
+            rules: showsScale ? engine.responseRules : [],
+            isDimmed: engine.isMonitorDimmed,
+            isOverlay: true
+        )
+    }
+}
+
+private struct AnalyzerPeakStripView: View {
+    let engine: EngineController
+
+    var body: some View {
+        HStack(spacing: engine.theme.metrics.controlSpacing) {
+            LevelMeter(
+                channels: [
+                    LevelMeter.Channel(
+                        label: "L", position: engine.meterLeft.position,
+                        hold: engine.meterLeft.holdPosition
+                    ),
+                    LevelMeter.Channel(
+                        label: "R", position: engine.meterRight.position,
+                        hold: engine.meterRight.holdPosition
+                    )
+                ],
+                isDimmed: engine.isMonitorDimmed
+            )
+            .frame(maxWidth: .infinity)
+            .help("Left/right peak level, in dB.")
+
+            LabelledReadout("Peak", Readout(engine.peakDisplay, unit: "dB", characterCount: 6))
+        }
+    }
+}
+
+private struct AnalyzerPhaseStripView: View {
+    let engine: EngineController
+
+    var body: some View {
+        HStack(spacing: engine.theme.metrics.controlSpacing) {
+            PhaseMeter(position: engine.correlation.position, isDimmed: engine.isMonitorDimmed)
+                .frame(maxWidth: .infinity)
+                .help(
+                    "Stereo phase correlation. +1 is fully in phase, "
+                        + "−1 is fully out of phase and will cancel in mono."
+                )
+
+            LabelledReadout("Phase", Readout(engine.correlationDisplay, characterCount: 6))
+        }
+    }
+}
+
+private struct AnalyzerPlaceholder: View {
+    @Environment(\.theme) private var theme
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(theme.typography.caption)
+            .foregroundStyle(theme.colors.labelSecondary)
+            .frame(maxWidth: .infinity, minHeight: theme.metrics.graphHeight)
+    }
+}
+
+private extension EngineController {
+    var noSignalText: String { status.isRunning ? "LISTENING…" : "NO SIGNAL" }
+    var isMonitorDimmed: Bool { isAnalyzerDimmed || isDisplayIdle }
 }

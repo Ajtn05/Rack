@@ -26,10 +26,12 @@ public enum ThemeRegistry {
     /// because a theme was removed.
     public static let fallback: any Theme = SystemTheme()
 
+    private static let byID: [String: any Theme] = Dictionary(
+        uniqueKeysWithValues: all.map { ($0.id, $0) }
+    )
+
     public static func theme(id: String?) -> any Theme {
-        guard let id, let match = all.first(where: { $0.id == id }) else {
-            return fallback
-        }
-        return match
+        guard let id else { return fallback }
+        return byID[id] ?? fallback
     }
 }

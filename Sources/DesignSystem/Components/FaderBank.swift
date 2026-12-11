@@ -92,38 +92,37 @@ public struct FaderBank: View {
     private var capWidth: CGFloat { theme.metrics.knobDiameter / 2 }
 
     private func fader(for band: Band) -> some View {
-        GeometryReader { proxy in
-            let height = proxy.size.height
-            let travel = max(height - theme.metrics.faderCapHeight, 1)
-            let fraction = normalised(band.value)
-            let capY = travel * (1 - fraction)
+        let height = theme.metrics.faderHeight
+        let capHeight = theme.metrics.faderCapHeight
+        let travel = max(height - capHeight, 1)
+        let fraction = normalised(band.value)
+        let capY = travel * (1 - fraction)
 
-            ZStack(alignment: .top) {
-                groove(height: height)
+        return ZStack(alignment: .top) {
+            groove
 
-                // Always the nominal colour. Amber means peak, clip or
-                // attention; a fader that has been moved is none of those.
-                // Greying the ones at centre was worse still — at flat that is
-                // every band, and a bank of grey caps reads as disabled.
-                RoundedRectangle(cornerRadius: theme.chrome.cornerRadius)
-                    .fill(theme.colors.meterNominal)
-                    .frame(height: theme.metrics.faderCapHeight)
-                    .offset(y: capY)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { drag in
-                        let clamped = min(max(drag.location.y - theme.metrics.faderCapHeight / 2, 0), travel)
-                        let raw = 1 - (clamped / travel)
-                        onChange(band.id, detented(value(from: raw)))
-                    }
-            )
+            // Always the nominal colour. Amber means peak, clip or
+            // attention; a fader that has been moved is none of those.
+            // Greying the ones at centre was worse still — at flat that is
+            // every band, and a bank of grey caps reads as disabled.
+            RoundedRectangle(cornerRadius: theme.chrome.cornerRadius)
+                .fill(theme.colors.meterNominal)
+                .frame(height: capHeight)
+                .offset(y: capY)
         }
-        .frame(width: capWidth, height: theme.metrics.faderHeight)
+        .frame(width: capWidth, height: height)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { drag in
+                    let clamped = min(max(drag.location.y - capHeight / 2, 0), travel)
+                    let raw = 1 - (clamped / travel)
+                    onChange(band.id, detented(value(from: raw)))
+                }
+        )
     }
 
-    private func groove(height: CGFloat) -> some View {
+    private var groove: some View {
         RoundedRectangle(cornerRadius: theme.metrics.faderTrackWidth / 2)
             .fill(theme.colors.controlTrack)
             .frame(width: theme.metrics.faderTrackWidth)

@@ -20,25 +20,32 @@ func rackProcessWidth(
     let target = block.pointee.widthGain
     let smoothing = context.pointee.dsp.smoothingCoefficient
 
+    @inline(__always)
+    func mix(left: inout Float, right: inout Float, width: Float) {
+        let mid = (left + right) * 0.5
+        let side = (left - right) * 0.5 * width
+        left = mid + side
+        right = mid - side
+    }
+
     // Unity width is the identity — `mid + side` reconstructs each channel — so
     // once the knob has settled back to 1 there is nothing to do and the
     // mid/side decode is skipped. Skipping is in fact *more* transparent than
     // running it, since it avoids the sub-ULP rounding of the (L±R)/2 round
     // trip; kept running while the ramp is still on its way to 1 so a move back
     // to centre does not step.
-    if target == 1, context.pointee.widthGain == 1 { return }
-
-    @inline(__always)
-    func mix(left: inout Float, right: inout Float) {
-        context.pointee.widthGain = rackSmooth(
-            context.pointee.widthGain, toward: target, coefficient: smoothing
-        )
-        let width = context.pointee.widthGain
-        let mid = (left + right) * 0.5
-        let side = (left - right) * 0.5
-        left = mid + side * width
-        right = mid - side * width
+    var width = context.pointee.widthGain
+    if width == target {
+        guard width != 1 else { return }
+        rackWalkStereoPairs(buffers: buffers) { left, right in
+            mix(left: &left, right: &right, width: target)
+        }
+        return
     }
 
-    rackWalkStereoPairs(buffers: buffers, mix)
+    rackWalkStereoPairs(buffers: buffers) { left, right in
+        width = rackSmooth(width, toward: target, coefficient: smoothing)
+        if width != 1 { mix(left: &left, right: &right, width: width) }
+    }
+    context.pointee.widthGain = width
 }

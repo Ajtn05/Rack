@@ -70,16 +70,13 @@ public struct SpectrumBars: View {
             }
 
             if hasLegend {
-                HStack(spacing: gap) {
-                    ForEach(Array(bands.enumerated()), id: \.offset) { _, band in
-                        Text(band.label ?? "")
-                            .font(theme.typography.caption)
-                            .foregroundStyle(theme.colors.labelSecondary)
-                            .lineLimit(1)
-                            .fixedSize()
-                            .frame(maxWidth: .infinity)
-                    }
-                }
+                SpectrumLegendRow(
+                    labels: bands.map(\.label),
+                    gap: gap,
+                    themeID: theme.id,
+                    isLight: theme.chrome.isLight
+                )
+                .equatable()
             }
         }
         .padding(theme.metrics.tightSpacing)
@@ -90,9 +87,9 @@ public struct SpectrumBars: View {
         .overlay(border)
         // No implicit animation: the ballistics upstream are the only smoothing
         // wanted, and SwiftUI adding its own on top of a thirty-per-second
-        // update reads as lag. One modifier over the whole row now, rather than
-        // two on each of thirty-one bars.
-        .animation(nil, value: bands)
+        // update reads as lag. Clearing the transaction directly also skips an
+        // O(N) array comparison on every frame.
+        .transaction { $0.animation = nil }
     }
 
     // MARK: - Pieces
@@ -124,6 +121,8 @@ public struct SpectrumBars: View {
         guard barWidth > 0 else { return }
 
         let corner = theme.chrome.cornerRadius / 2
+        let isRounded = corner > 0
+        let cornerSize = CGSize(width: corner, height: corner)
         let marker = max(theme.chrome.borderWidth, 1) * 2
 
         var tracks = Path()
@@ -135,19 +134,23 @@ public struct SpectrumBars: View {
             let level = clamp(band.level)
             let hold = clamp(band.hold)
 
-            tracks.addRoundedRect(
-                in: CGRect(x: x, y: 0, width: barWidth, height: height),
-                cornerSize: CGSize(width: corner, height: corner)
-            )
+            let trackRect = CGRect(x: x, y: 0, width: barWidth, height: height)
+            if isRounded {
+                tracks.addRoundedRect(in: trackRect, cornerSize: cornerSize)
+            } else {
+                tracks.addRect(trackRect)
+            }
 
             let levelHeight = height * level
             if levelHeight > 0 {
-                levels.addRoundedRect(
-                    in: CGRect(
-                        x: x, y: height - levelHeight, width: barWidth, height: levelHeight
-                    ),
-                    cornerSize: CGSize(width: corner, height: corner)
+                let levelRect = CGRect(
+                    x: x, y: height - levelHeight, width: barWidth, height: levelHeight
                 )
+                if isRounded {
+                    levels.addRoundedRect(in: levelRect, cornerSize: cornerSize)
+                } else {
+                    levels.addRect(levelRect)
+                }
             }
 
             // Held clear of the top edge by its own thickness, or a band at
@@ -213,6 +216,37 @@ public struct SpectrumBars: View {
     private var hasLegend: Bool { bands.contains { $0.label != nil } }
 
     private func clamp(_ value: Double) -> Double { min(max(value, 0), 1) }
+}
+
+/// Frequency axis labels below `SpectrumBars`, isolated via `Equatable` on
+/// `[String?]` so 30 Hz level updates never re-diff 31 `Text` nodes.
+private struct SpectrumLegendRow: View, Equatable {
+    @Environment(\.theme) private var theme
+
+    let labels: [String?]
+    let gap: CGFloat
+    let themeID: String
+    let isLight: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.labels == rhs.labels
+            && lhs.gap == rhs.gap
+            && lhs.themeID == rhs.themeID
+            && lhs.isLight == rhs.isLight
+    }
+
+    var body: some View {
+        HStack(spacing: gap) {
+            ForEach(Array(labels.enumerated()), id: \.offset) { _, label in
+                Text(label ?? "")
+                    .font(theme.typography.caption)
+                    .foregroundStyle(theme.colors.labelSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(maxWidth: .infinity)
+            }
+        }
+    }
 }
 
 /// Rendered under every registered theme, so a new skin shows up here

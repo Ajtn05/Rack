@@ -25,25 +25,49 @@ struct RackTileLayout: Layout {
         static let defaultValue = false
     }
 
+    struct Cache {
+        let naturalWidths: [CGFloat]
+        let isFullWidth: [Bool]
+    }
+
+    private struct Column {
+        let index: Int
+        let naturalWidth: CGFloat
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache(
+            naturalWidths: subviews.map { $0.sizeThatFits(.unspecified).width },
+            isFullWidth: subviews.map { $0[IsFullWidthKey.self] }
+        )
+    }
+
     func sizeThatFits(
-        proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache
     ) -> CGSize {
-        let width = proposal.width ?? naturalWidth(of: subviews)
-        let rows = packRows(subviews: subviews, availableWidth: width)
-        return CGSize(width: width, height: totalHeight(of: rows, subviews: subviews, rowWidth: width))
+        let width = proposal.width ?? (
+            cache.naturalWidths.reduce(0, +) + spacing * CGFloat(max(subviews.count - 1, 0))
+        )
+        let rows = packRows(cache: cache, availableWidth: width)
+        let rowsHeight = rows.reduce(CGFloat.zero) { height, row in
+            let widths = columnWidths(for: row, totalWidth: width)
+            return height + rowHeight(row, subviews: subviews, columnWidths: widths)
+        }
+        let gaps = spacing * CGFloat(max(rows.count - 1, 0))
+        return CGSize(width: width, height: rowsHeight + gaps)
     }
 
     func placeSubviews(
-        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+        in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache
     ) {
-        let rows = packRows(subviews: subviews, availableWidth: bounds.width)
+        let rows = packRows(cache: cache, availableWidth: bounds.width)
         var y = bounds.minY
         for row in rows {
-            let widths = columnWidths(for: row, subviews: subviews, totalWidth: bounds.width)
+            let widths = columnWidths(for: row, totalWidth: bounds.width)
             let height = rowHeight(row, subviews: subviews, columnWidths: widths)
             var x = bounds.minX
-            for (index, width) in zip(row, widths) {
-                subviews[index].place(
+            for (column, width) in zip(row, widths) {
+                subviews[column.index].place(
                     at: CGPoint(x: x, y: y),
                     proposal: ProposedViewSize(width: width, height: height)
                 )
@@ -53,11 +77,9 @@ struct RackTileLayout: Layout {
         }
     }
 
-    // MARK: - Packing
-
-    private func packRows(subviews: Subviews, availableWidth: CGFloat) -> [[Int]] {
-        var rows: [[Int]] = []
-        var current: [Int] = []
+    private func packRows(cache: Cache, availableWidth: CGFloat) -> [[Column]] {
+        var rows: [[Column]] = []
+        var current: [Column] = []
         var currentMinimumSum: CGFloat = 0
 
         func flush() {
@@ -67,87 +89,36 @@ struct RackTileLayout: Layout {
             currentMinimumSum = 0
         }
 
-        for index in subviews.indices {
-            let subview = subviews[index]
-            if subview[IsFullWidthKey.self] {
+        for (index, minimum) in cache.naturalWidths.enumerated() {
+            let column = Column(index: index, naturalWidth: minimum)
+            if cache.isFullWidth[index] {
                 flush()
-                rows.append([index])
+                rows.append([column])
                 continue
             }
 
-            let minimum = subview.sizeThatFits(.unspecified).width
-            let candidateSum = currentMinimumSum + minimum
-            // One gap for every panel already in the row, plus the one this
-            // would add.
             let candidateSpacing = spacing * CGFloat(current.count)
-            if current.isEmpty || candidateSum + candidateSpacing <= availableWidth {
-                current.append(index)
-                currentMinimumSum = candidateSum
-            } else {
+            if currentMinimumSum + minimum + candidateSpacing > availableWidth {
                 flush()
-                current = [index]
-                currentMinimumSum = minimum
             }
+            current.append(column)
+            currentMinimumSum += minimum
         }
         flush()
         return rows
     }
 
-    // MARK: - Sizing
-
-    /// Each panel in a row gets at least its own measured minimum — never
-    /// less, which is the one thing `packRows` already guaranteed the *sum*
-    /// of the row would fit — plus an equal share of whatever is left over.
-    ///
-    /// Splitting the row's width evenly instead, regardless of what each
-    /// panel actually asked for, is what let a row `packRows` had correctly
-    /// sized *in total* still hand one narrow-content panel more than it
-    /// needed while handing a wide-content one less than its own measured
-    /// minimum — the exact overflow this layout exists to prevent. A panel
-    /// with more to say keeps the room it measured as needing; a panel with
-    /// less does not inflate to match it.
-    private func columnWidths(for row: [Int], subviews: Subviews, totalWidth: CGFloat) -> [CGFloat] {
-        guard row.count > 1 else {
-            // A solo full-width panel still has to clear its own measured
-            // minimum, the same guarantee `packRows` already gives every
-            // multi-panel row by construction (it never adds a panel unless
-            // the row's running sum still fits). Without this, a window
-            // narrower than the panel's real content — a restored frame from
-            // a wider screen, say — would hand the panel less than it needs
-            // and it would clip rather than the window ever knowing to grow.
-            let measured = subviews[row[0]].sizeThatFits(.unspecified).width
-            return [max(totalWidth, measured)]
-        }
-        let naturals = row.map { subviews[$0].sizeThatFits(.unspecified).width }
+    /// Start each column at its measured width and share any extra space.
+    private func columnWidths(for row: [Column], totalWidth: CGFloat) -> [CGFloat] {
         let totalSpacing = spacing * CGFloat(row.count - 1)
-        let surplus = max(totalWidth - totalSpacing - naturals.reduce(0, +), 0)
-        let extra = surplus / CGFloat(row.count)
-        return naturals.map { $0 + extra }
+        let minimumWidth = row.reduce(CGFloat.zero) { $0 + $1.naturalWidth }
+        let extra = max(totalWidth - totalSpacing - minimumWidth, 0) / CGFloat(row.count)
+        return row.map { $0.naturalWidth + extra }
     }
 
-    private func rowHeight(_ row: [Int], subviews: Subviews, columnWidths: [CGFloat]) -> CGFloat {
-        zip(row, columnWidths).map { index, width in
-            subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+    private func rowHeight(_ row: [Column], subviews: Subviews, columnWidths: [CGFloat]) -> CGFloat {
+        zip(row, columnWidths).map { column, width in
+            subviews[column.index].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
         }.max() ?? 0
-    }
-
-    private func totalHeight(of rows: [[Int]], subviews: Subviews, rowWidth: CGFloat) -> CGFloat {
-        var height: CGFloat = 0
-        for (index, row) in rows.enumerated() {
-            let widths = columnWidths(for: row, subviews: subviews, totalWidth: rowWidth)
-            height += rowHeight(row, subviews: subviews, columnWidths: widths)
-            if index < rows.count - 1 { height += spacing }
-        }
-        return height
-    }
-
-    /// The layout's own "ideal size" query, for when nothing proposes a
-    /// width at all. Nothing in the rack's real usage asks for this — the
-    /// scroll view always proposes its actual width — but `sizeThatFits`
-    /// still has to answer, and one row of every panel at its own natural
-    /// width is the honest answer to "how wide do you want to be."
-    private func naturalWidth(of subviews: Subviews) -> CGFloat {
-        subviews.reduce(CGFloat.zero) { $0 + $1.sizeThatFits(.unspecified).width }
-            + spacing * CGFloat(max(subviews.count - 1, 0))
     }
 }

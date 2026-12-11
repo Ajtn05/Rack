@@ -43,98 +43,32 @@ public enum EngineStatus: Equatable, Sendable {
     }
 }
 
-/// Everything the Phase 1 screen displays. Phase 6 will present these through
-/// themed components rather than raw text; the values do not change.
+/// Device and session information shared by the rack and menu bar.
 public struct EngineReadout: Equatable, Sendable {
     public var deviceName: String = "—"
-
-    /// The stable device identifier, which is what auto-switching rules match
-    /// on. The name is for people; this is for the rules.
     public var outputDeviceUID: String?
     public var sampleRate: Double = 0
-    /// Channels across the last callback's input buffers — what the tap is
-    /// actually handing the render path, published from the audio thread
-    /// rather than read off the aggregate device. The two are different
-    /// questions, and this is the one a diagnostics panel is for; see
-    /// `TapRenderContext.inputChannels`.
-    public var inputChannelCount: Int = 0
     public var outputChannelCount: Int = 0
+    public var lastStartMilliseconds: Double = 0
+}
+
+/// IOProc and publication counters refreshed on the diagnostics heartbeat.
+public struct EngineCounters: Equatable, Sendable {
     public var framesRendered: UInt64 = 0
     public var buffersRendered: UInt64 = 0
     public var silentBuffers: UInt64 = 0
     public var mismatchedBuffers: UInt64 = 0
-
-    /// Times the DSP chain bypassed itself after producing a non-finite
-    /// sample. Should stay at zero.
+    public var inputChannelCount: Int = 0
     public var dspFaults: UInt64 = 0
-
-    /// How long the last start or device rebuild took, in milliseconds — the
-    /// width of the audio gap. Measured rather than assumed, because
-    /// destroying and recreating an aggregate device is not instantaneous and
-    /// it is worth knowing how far from instantaneous it is.
-    public var lastStartMilliseconds: Double = 0
-
-    /// Parameter sets handed to the engine. A plumbing statistic: if this does
-    /// not move while a control is worked, the fault is between the screen and
-    /// the engine, not inside it.
-    ///
-    /// Refreshed on the heartbeat rather than on every poll, along with the
-    /// counters above — so "worked" now means over a few seconds rather than
-    /// instantaneously. That is the right resolution for the question it
-    /// answers, and the reason for the change is in `apply(_:elapsed:)`.
     public var publicationCount: UInt64 = 0
 
-    /// Average frames per IOProc call — the buffer size actually in use, as
-    /// opposed to the one we asked for.
-    ///
-    /// The only reason `framesRendered` is still carried: the raw total is no
-    /// longer shown anywhere, but the average is, and it is this divided by
-    /// `buffersRendered`.
     public var averageBufferFrames: UInt64 {
         guard buffersRendered > 0 else { return 0 }
         return framesRendered / buffersRendered
     }
-
-}
-
-/// The part of the engine's state that changes on every poll: what the meters
-/// read.
-///
-/// Split out from `EngineReadout` for one reason, and it is a battery reason
-/// rather than a tidiness one. `@Observable` tracks whole stored properties,
-/// not the fields inside them, so a view reading *any* part of `readout` is
-/// invalidated when *any other* part changes. With the levels living in there,
-/// a peak that moved — which it does thirty times a second while music plays —
-/// redrew the diagnostics panel, the output-device selector and the menu bar
-/// summary, none of which show a level.
-///
-/// Now the two are separate properties: whatever reads levels redraws at meter
-/// rate because that is its job, and whatever reads the device and the counters
-/// redraws when the device or the counters actually change.
-public struct EngineLevels: Equatable, Sendable {
-    public var peakLeft: Float = 0
-    public var peakRight: Float = 0
-
-    /// The compressor's current gain reduction, in dB — already the settled
-    /// reading the audio thread's own attack/release produced.
-    public var compressorReductionDecibels: Float = 0
-
-    /// What the limiter is currently holding back, in dB. Zero whenever the
-    /// signal is under the ceiling, which is most of the time and is the
-    /// point.
-    public var limiterReductionDecibels: Float = 0
-
-    /// What the howl detector is cutting the microphone by, in dB. Zero for
-    /// any room that never howls, which is the point in exactly the same way.
-    public var feedbackDuckDecibels: Float = 0
 }
 
 /// Owns the audio engine and exposes it to the UI.
-///
-/// The polling loop exists because the audio thread cannot notify anyone —
-/// it publishes counters to lock-free atomics and something else has to come
-/// and look. Ten times a second is well under a display refresh and costs a
-/// handful of relaxed loads.
 @MainActor
 @Observable
 @dynamicMemberLookup
@@ -142,13 +76,16 @@ public final class EngineController {
     public internal(set) var status: EngineStatus = .idle
     public internal(set) var readout = EngineReadout()
 
-    /// What the meters read, kept apart from `readout` so that a moving peak
-    /// does not invalidate every view showing a device name — see
-    /// `EngineLevels`.
-    public internal(set) var levels = EngineLevels()
+    public internal(set) var counters = EngineCounters()
+    public internal(set) var compressorReductionDecibels: Float = 0
+    public internal(set) var limiterReductionDecibels: Float = 0
+    public internal(set) var feedbackDuckDecibels: Float = 0 {
+        didSet {
+            let ducking = feedbackDuckDecibels > 0.1
+            if ducking != isDuckingFeedback { isDuckingFeedback = ducking }
+        }
+    }
 
-    /// Meter ballistics, kept separately from the raw peaks in `readout`
-    /// because they carry state across updates rather than being a snapshot.
     public internal(set) var meterLeft = PeakMeter()
     public internal(set) var meterRight = PeakMeter()
 
@@ -181,6 +118,16 @@ public final class EngineController {
     /// nothing to run, not a sixth of its active cost.
     public internal(set) var isDisplayIdle = false
 
+    /// Whether the Rack window can currently display the meters.
+    public private(set) var isWindowVisible = false
+
+    public func setWindowVisible(_ visible: Bool) {
+        guard visible != isWindowVisible else { return }
+        isWindowVisible = visible
+        if visible { lastInteractionAt = ContinuousClock.now }
+        updateMonitoring()
+    }
+
     /// Whether the monitor is allowed to dim itself at all. Off for someone
     /// who wants the display readable across the room, or who finds a
     /// meter that changes brightness on its own more distracting than the
@@ -196,9 +143,7 @@ public final class EngineController {
         }
     }
 
-    /// When a control was last touched. Advanced by `scheduleStateSave`,
-    /// which every parameter change, preset action, and mode switch already
-    /// calls — one hook rather than one at every call site.
+    /// The most recent interaction or occasion when the Rack became visible.
     @ObservationIgnored var lastInteractionAt = ContinuousClock.now
 
     /// The full decoded Core Audio error, kept separately from `status` so a
@@ -264,6 +209,8 @@ public final class EngineController {
     /// The last frame taken from the analyzer, and when. Asking for anything
     /// newer than this is how sixty polls a second turn into thirty updates.
     @ObservationIgnored var lastSpectrumSequence: UInt64 = 0
+    @ObservationIgnored var lastGoniometerWritten: UInt64 = 0
+    @ObservationIgnored var lastSessionGeneration: UInt64 = 0
     @ObservationIgnored var lastSpectrumTick: ContinuousClock.Instant?
 
     /// The goniometer's raw material: the most recent window of stereo
@@ -273,28 +220,6 @@ public final class EngineController {
     /// stereo image's *shape* at display rate without a phosphor-persistence
     /// model this first pass does not attempt.
     public internal(set) var goniometerSamples: [GoniometerSample] = []
-
-    func applyAnalyzerMode() {
-        let needsSpectrum = analyzerMode.needsSpectrumCapture
-        let needsGoniometer = analyzerMode.needsGoniometerCapture
-        Task { [tap] in
-            await tap.setSpectrumEnabled(needsSpectrum)
-            await tap.setGoniometerEnabled(needsGoniometer)
-        }
-        if !needsSpectrum { clearSpectrum() }
-        if !needsGoniometer { clearGoniometer() }
-    }
-
-    func clearSpectrum() {
-        spectrumBallistics.reset()
-        beatMeter.reset()
-        lastSpectrumSequence = 0
-        lastSpectrumTick = nil
-    }
-
-    func clearGoniometer() {
-        goniometerSamples = []
-    }
 
     /// Per-application volume and mute. Mutate through the helpers in
     /// `AppMixController`.
@@ -312,10 +237,14 @@ public final class EngineController {
     /// The selected skin. Changing it redraws everything and touches no other
     /// state — which is the entire claim the DesignSystem boundary makes.
     public var themeID: String = ThemeRegistry.fallback.id {
-        didSet { noteInteraction() }
+        didSet {
+            guard themeID != oldValue else { return }
+            theme = ThemeRegistry.theme(id: themeID)
+            noteInteraction()
+        }
     }
 
-    public var theme: any Theme { ThemeRegistry.theme(id: themeID) }
+    public private(set) var theme: any Theme = ThemeRegistry.fallback
 
     /// Which panel sits where. User-arranged by dragging a panel's own title
     /// bar onto another — see `RackScreen` — and otherwise the rack's own
@@ -327,7 +256,11 @@ public final class EngineController {
     /// Visibility is a layout preference; hiding a panel never bypasses its DSP.
     /// Writes go through `setPanelEnabled` so the amplifier cannot be removed.
     public private(set) var enabledPanels = RackPanelKind.defaultEnabledPanels {
-        didSet { noteInteraction() }
+        didSet {
+            guard enabledPanels != oldValue else { return }
+            noteInteraction()
+            updateMonitoring()
+        }
     }
 
     public var visiblePanelOrder: [RackPanelKind] {
@@ -335,7 +268,7 @@ public final class EngineController {
     }
 
     public func setPanelEnabled(_ kind: RackPanelKind, isEnabled: Bool) {
-        guard kind != .amplifier else { return }
+        guard kind != .amplifier, enabledPanels.contains(kind) != isEnabled else { return }
         if isEnabled {
             enabledPanels.insert(kind)
         } else {
@@ -344,6 +277,7 @@ public final class EngineController {
     }
 
     public func resetPanelVisibility() {
+        guard enabledPanels != RackPanelKind.defaultEnabledPanels else { return }
         enabledPanels = RackPanelKind.defaultEnabledPanels
     }
 
@@ -428,58 +362,65 @@ public final class EngineController {
     /// migration, a restore) can call `scheduleStateSave()` without silently
     /// cancelling standby, and a future interaction that has nothing to
     /// persist yet still wakes the display.
-    private func noteInteraction() {
+    func noteInteraction() {
         lastInteractionAt = ContinuousClock.now
-        // A no-op unless it was actually idle, which is the common case —
-        // this runs on every frame of a slider drag.
+        slowPollSleep?.cancel()
         if isDisplayIdle { exitDisplayIdle() }
         scheduleStateSave()
     }
 
-    /// Persist session state, coalesced.
-    ///
-    /// Every slider movement changes the parameters, and writing JSON sixty
-    /// times a second would be absurd. One second after the last change is
-    /// soon enough to survive a quit and cheap enough to ignore.
+    /// Coalesce slider changes before sending a session snapshot to the store.
     func scheduleStateSave() {
         stateSaveTask?.cancel()
         stateSaveTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .seconds(1), tolerance: .milliseconds(100))
             guard !Task.isCancelled, let self else { return }
-            self.store.save(
-                state: PresetStore.SessionState(
-                    activePresetID: self.activePresetID,
-                    appMix: self.appMix,
-                    parameters: self.parameters,
-                    themeID: self.themeID,
-                    analyzerMode: self.analyzerMode.rawValue,
-                    isIdleTimeoutEnabled: self.isIdleTimeoutEnabled,
-                    panelOrder: self.panelOrder.map(\.rawValue),
-                    enabledPanels: self.enabledPanels.map(\.rawValue),
-                    fullWidthPanels: self.fullWidthPanels.map(\.rawValue),
-                    fullHeightPanels: self.fullHeightPanels.map(\.rawValue),
-                    isMenuBarOnly: self.isMenuBarOnly,
-                    micMonitor: self.micMonitor,
-                    isPoweredOn: self.isPoweredOn
-                )
-            )
+            self.stateSaveTask = nil
+            self.enqueueStateSave()
         }
+    }
+
+    /// Commit a pending debounced save and drain the store before termination.
+    public func flushPendingSaves() {
+        if let stateSaveTask {
+            stateSaveTask.cancel()
+            self.stateSaveTask = nil
+            enqueueStateSave()
+        }
+        store.flush()
+    }
+
+    private func enqueueStateSave() {
+        store.saveAsync(
+            state: PresetStore.SessionState(
+                activePresetID: activePresetID,
+                appMix: appMix,
+                parameters: parameters,
+                themeID: themeID,
+                analyzerMode: analyzerMode.rawValue,
+                isIdleTimeoutEnabled: isIdleTimeoutEnabled,
+                panelOrder: panelOrder.map(\.rawValue),
+                enabledPanels: enabledPanels.map(\.rawValue),
+                fullWidthPanels: fullWidthPanels.map(\.rawValue),
+                fullHeightPanels: fullHeightPanels.map(\.rawValue),
+                isMenuBarOnly: isMenuBarOnly,
+                micMonitor: micMonitor,
+                isPoweredOn: isPoweredOn
+            )
+        )
     }
 
     /// The processes Core Audio can route audio for, refreshed while running.
     public internal(set) var audioProcesses: [AudioProcessInfo] = []
 
-    /// Which of them actually have a tap of their own. Refreshed on the same
-    /// beat as the process list, and the difference between this and the app
-    /// mix is what a row shows as global-only.
+    /// Which applications actually have an individual tap.
     public internal(set) var controlledApplicationIDs: Set<String> = []
 
-    /// Everywhere audio could be sent. Refreshed on the same beat as the
-    /// process list, and whenever the engine reports a device change.
+    /// Everywhere audio could be sent, refreshed when hardware changes.
     public internal(set) var outputDevices: [OutputDeviceInfo] = []
 
     /// Everywhere audio could be captured from, for the mic monitor's picker.
-    /// Refreshed on the same beat as `outputDevices`.
+    /// Refreshed alongside `outputDevices` when hardware changes.
     public internal(set) var inputDevices: [InputDeviceInfo] = []
 
     // MARK: - Microphone monitoring
@@ -493,10 +434,17 @@ public final class EngineController {
         var next = micMonitor
         transform(&next)
         guard next != micMonitor else { return }
+        let refreshFeedbackHold = next.isEnabled != micMonitor.isEnabled
+            || next.isFeedbackGuardEnabled != micMonitor.isFeedbackGuardEnabled
         micMonitor = next
-        Task { [weak self, tap, next] in
+        Task { [weak self, tap] in
             await tap.setMicMonitor(next)
-            self?.isMicHeldForFeedback = await tap.isMicHeldForFeedback()
+            guard refreshFeedbackHold else { return }
+            let held = await tap.isMicHeldForFeedback()
+            guard let self, self.micMonitor.isEnabled == next.isEnabled,
+                  self.micMonitor.isFeedbackGuardEnabled == next.isFeedbackGuardEnabled
+            else { return }
+            if self.isMicHeldForFeedback != held { self.isMicHeldForFeedback = held }
         }
         noteInteraction()
     }
@@ -548,9 +496,7 @@ public final class EngineController {
     /// Whether the feedback guard is holding the microphone out of the signal
     /// path because the output is a loudspeaker.
     ///
-    /// Refreshed on the heartbeat and whenever the engine reports a device
-    /// change, which are the two moments it can alter — it is a fact about
-    /// which output is selected, not about anything the audio thread measures.
+    /// Refreshed when the hardware, monitor switch, or guard setting changes.
     public internal(set) var isMicHeldForFeedback = false
 
     /// Whether to hold the monitor closed when the output is a loudspeaker.
@@ -564,14 +510,12 @@ public final class EngineController {
 
     /// True while the howl detector is actually cutting the microphone, for a
     /// lamp that says so — the same convention `isLimiting` uses.
-    public var isDuckingFeedback: Bool {
-        levels.feedbackDuckDecibels > 0.1
-    }
+    public private(set) var isDuckingFeedback = false
 
     /// What the detector is taking off, for the readout. Always a cut, so it
     /// reads as one.
     public var feedbackDuckDisplay: String {
-        "−\(levels.feedbackDuckDecibels.formatted(.number.precision(.fractionLength(1))))"
+        "−\(feedbackDuckDecibels.formatted(.number.precision(.fractionLength(1))))"
     }
 
     /// Whether the monitor is switched on but has nothing to capture from —
@@ -630,9 +574,23 @@ public final class EngineController {
     public func update(_ transform: (inout DSPParameters) -> Void) {
         var next = parameters
         transform(&next)
-        parameters = next.normalised()
-        refreshResponseCurve()
-        Task { [tap, parameters] in await tap.setParameters(parameters) }
+        let normalised = next.normalised()
+        let previous = parameters
+        guard normalised != previous else { return }
+
+        parameters = normalised
+        if normalised.preampDecibels != previous.preampDecibels
+            || normalised.bandGains != previous.bandGains
+            || normalised.toneBassDecibels != previous.toneBassDecibels
+            || normalised.toneTrebleDecibels != previous.toneTrebleDecibels
+            || normalised.isToneDefeated != previous.isToneDefeated
+            || normalised.boostDepthDecibels != previous.boostDepthDecibels
+            || normalised.isHeadroomCompensationEnabled != previous.isHeadroomCompensationEnabled
+            || (normalised.boostDepthDecibels > 0 && normalised.volume != previous.volume)
+        {
+            refreshResponseCurve()
+        }
+        Task { [tap] in await tap.setParameters(normalised) }
         noteInteraction()
     }
 
@@ -690,7 +648,7 @@ public final class EngineController {
     /// cut, so it reads as one — the same convention
     /// `compressorGainReductionDisplay` uses.
     public var limiterReductionDisplay: String {
-        "−\(levels.limiterReductionDecibels.formatted(.number.precision(.fractionLength(1))))"
+        "−\(limiterReductionDecibels.formatted(.number.precision(.fractionLength(1))))"
     }
 
     /// True while the limiter is actually holding the signal back, for a lamp
@@ -698,7 +656,7 @@ public final class EngineController {
     /// staying out of the way; one that is lit constantly is the signal that
     /// something upstream is too hot.
     public var isLimiting: Bool {
-        levels.limiterReductionDecibels > 0.1
+        limiterReductionDecibels > 0.1
     }
 
     // MARK: - Compressor
@@ -709,12 +667,12 @@ public final class EngineController {
     /// it deepens. `20` dB is where the printed scale ends; anything past it
     /// pins rather than running off the face.
     public var compressorGainReductionPosition: Double {
-        1 - min(max(Double(levels.compressorReductionDecibels), 0) / 20, 1)
+        1 - min(max(Double(compressorReductionDecibels), 0) / 20, 1)
     }
 
     /// The reading beside the meter, always shown as a cut.
     public var compressorGainReductionDisplay: String {
-        "−\(levels.compressorReductionDecibels.formatted(.number.precision(.fractionLength(1))))"
+        "−\(compressorReductionDecibels.formatted(.number.precision(.fractionLength(1))))"
     }
 
     // MARK: - Sound Field Processor
@@ -846,6 +804,7 @@ public final class EngineController {
     // MARK: - The shell
 
     @ObservationIgnored let hotKeys = HotKeyMonitor()
+    @ObservationIgnored var isShellStarted = false
 
     /// Called when something asks for the rack window to come forward — the
     /// ⌥⌘R shortcut, or the menu bar's own item. Set by the App target, which
@@ -871,16 +830,9 @@ public final class EngineController {
     public var isMenuBarOnly: Bool = false {
         didSet {
             guard isMenuBarOnly != oldValue else { return }
-            applyActivationPolicy()
-            // Coming back out of the menu bar has to re-activate and show
-            // itself: an app that changes to `.regular` while another app is
-            // frontmost gets its Dock icon back and nothing else, which reads
-            // as the switch not having worked. Only on the user's own edge,
-            // never at launch — hence here rather than inside
-            // `applyActivationPolicy`, which `init` also calls.
-            if !isMenuBarOnly {
-                NSApplication.shared.activate(ignoringOtherApps: true)
-                showWindow?()
+            if isShellStarted {
+                applyActivationPolicy()
+                if !isMenuBarOnly { showWindow?() }
             }
             noteInteraction()
         }
@@ -899,12 +851,17 @@ public final class EngineController {
     @ObservationIgnored var startingAt: ContinuousClock.Instant?
     @ObservationIgnored nonisolated(unsafe) var stateTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) var pollTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var slowPollSleep: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) var hardwareRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var captureTask: Task<Void, Never>?
+    @ObservationIgnored var monitoringMode: MonitoringMode?
+    @ObservationIgnored var lastHardwareRevision: UInt64?
+    @ObservationIgnored var lastProcessRevision: UInt64?
+    @ObservationIgnored var hasHardwareSnapshot = false
 
     public init(store: PresetStore = PresetStore()) {
         self.store = store
         observeStateChanges()
-        outputDevices = tap.outputDevices()
-        inputDevices = tap.inputDevices()
 
         presets = store.loadPresets()
         rules = store.loadRules()
@@ -916,7 +873,9 @@ public final class EngineController {
         activePresetID = state.activePresetID
         appMix = state.appMix
         parameters = state.parameters.normalised()
-        themeID = ThemeRegistry.theme(id: state.themeID).id
+        let restoredTheme = ThemeRegistry.theme(id: state.themeID)
+        themeID = restoredTheme.id
+        theme = restoredTheme
         analyzerMode = state.analyzerMode.flatMap(AnalyzerMode.init(rawValue:)) ?? .spectrum
         isIdleTimeoutEnabled = state.isIdleTimeoutEnabled ?? true
         panelOrder = Self.restoredPanelOrder(from: state.panelOrder)
@@ -935,13 +894,14 @@ public final class EngineController {
         isPoweredOn = state.isPoweredOn ?? true
         refreshResponseCurve()
 
-        // `didSet` does not fire for an assignment inside an initialiser, so
-        // the mode restored above has to be pushed to the engine by hand. The
-        // Dock policy restored alongside it is *not* applied here: this runs
-        // while the `@State` holding it is being constructed, which is before
-        // `NSApplication` exists at all. `startShell()` applies it once there
-        // is an application to apply it to.
-        applyAnalyzerMode()
+        updateMonitoring()
+        let initialDevices = Task.detached(priority: .utility) { AudioDevices.allDevices() }
+        Task { [weak self] in
+            let devices = await initialDevices.value
+            guard let self, !self.hasHardwareSnapshot else { return }
+            if self.outputDevices != devices.outputs { self.outputDevices = devices.outputs }
+            if self.inputDevices != devices.inputs { self.inputDevices = devices.inputs }
+        }
 
         foregroundAppBundleID = foregroundMonitor.currentBundleID
         foregroundMonitor.onChange = { [weak self] bundleID in
@@ -951,19 +911,15 @@ public final class EngineController {
         }
         foregroundMonitor.start()
 
-        // Last, once everything the first session is built from has been
-        // restored. Deliberately here rather than in `startShell()`, which the
-        // window's own `.task` calls: an amplifier that only powers on if a
-        // window happened to open is one that does nothing at all when Rack is
-        // launched into the menu bar, or by the login item, or with its window
-        // left closed from the last quit. Nothing below the actor boundary
-        // touches `NSApplication`, so this is safe to run before there is one.
+        // The audio engine starts independently of the Rack window and shell.
         if isPoweredOn { start() }
     }
 
     deinit {
         stateTask?.cancel()
         pollTask?.cancel()
+        slowPollSleep?.cancel()
+        hardwareRefreshTask?.cancel()
         stateSaveTask?.cancel()
     }
 

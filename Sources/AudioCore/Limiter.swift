@@ -115,6 +115,24 @@ func rackLimiterRequiredGain(peak: Float, ceiling: Float) -> Float {
     return ceiling / peak
 }
 
+/// Instant attack, smoothed release. Taking the needed gain immediately
+/// bounds this sample, and the final snap lets an idle limiter skip its pass.
+@inline(__always)
+func rackLimiterGain(_ current: Float, peak: Float, ceiling: Float, release: Float) -> Float {
+    let required = rackLimiterRequiredGain(peak: peak, ceiling: ceiling)
+    if required < current { return required }
+    if required >= 1, 1 - current <= 1e-5 { return 1 }
+    return rackSmooth(current, toward: required, coefficient: release)
+}
+
+/// Published as positive decibels of reduction, matching the compressor.
+@inline(__always)
+func rackPublishLimiterGain(context: UnsafeMutablePointer<TapRenderContext>, gain: Float) {
+    let reduction = gain < 1 ? -20 * log10f(max(gain, 1e-6)) : 0
+    context.pointee.limiterGain = gain
+    rack_u32_store(&context.pointee.limiterReductionBits, reduction.bitPattern)
+}
+
 /// Hold the output at or below the ceiling — the chain's final stage.
 ///
 /// Stereo-linked, like the compressor's detector and for the same reason: a
@@ -141,33 +159,13 @@ func rackProcessLimiter(
     // A defeated limiter releases toward unity rather than snapping there.
     let ceiling = coefficients.isActive ? coefficients.ceiling : .greatestFiniteMagnitude
 
-    @inline(__always)
-    func mix(left: inout Float, right: inout Float) {
-        let peak = max(abs(left), abs(right))
-        let required = rackLimiterRequiredGain(peak: peak, ceiling: ceiling)
-
-        // Instant attack, smoothed release. Taking the needed gain immediately
-        // is what bounds the output: by the time this sample is multiplied,
-        // the gain already accounts for it.
-        if required < context.pointee.limiterGain {
-            context.pointee.limiterGain = required
-        } else {
-            context.pointee.limiterGain = rackSmooth(
-                context.pointee.limiterGain, toward: required, coefficient: release
-            )
+    var gain = context.pointee.limiterGain
+    rackWalkStereoPairs(buffers: buffers) { left, right in
+        gain = rackLimiterGain(gain, peak: max(abs(left), abs(right)), ceiling: ceiling, release: release)
+        if gain != 1 {
+            left *= gain
+            right *= gain
         }
-
-        left *= context.pointee.limiterGain
-        right *= context.pointee.limiterGain
     }
-
-    rackWalkStereoPairs(buffers: buffers, mix)
-
-    // Published as a positive number of decibels of reduction, matching the
-    // compressor's own meter convention. `limiterGain` is ≤ 1, so the log is
-    // ≤ 0 and the sign flips.
-    let reduction = context.pointee.limiterGain < 1
-        ? -20 * log10f(max(context.pointee.limiterGain, 1e-6))
-        : 0
-    rack_u32_store(&context.pointee.limiterReductionBits, reduction.bitPattern)
+    rackPublishLimiterGain(context: context, gain: gain)
 }

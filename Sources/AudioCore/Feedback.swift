@@ -86,6 +86,7 @@ public enum FeedbackGuard {
     /// worth chasing. Room tone can drift upward by a good margin in relative
     /// terms while remaining inaudible.
     public static let floorDecibels: Float = -45
+    static let floorAmplitude: Float = powf(10, floorDecibels / 20)
 
     /// How far the fast envelope must sit above the slow one to count as
     /// *growing*: +4 dB. Feedback grows exponentially and does not stop; the
@@ -176,7 +177,7 @@ struct FeedbackCoefficients {
         coefficients.isActive = isEnabled && micStreamIndex != nil
         coefficients.micStream = micStreamIndex.map(Int32.init) ?? -1
         coefficients.sampleRate = Float(sampleRate > 0 ? sampleRate : 48_000)
-        coefficients.floorAmplitude = powf(10, FeedbackGuard.floorDecibels / 20)
+        coefficients.floorAmplitude = FeedbackGuard.floorAmplitude
         return coefficients
     }
 }

@@ -13,23 +13,14 @@ struct RackApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        let engine = configureShell()
         // `Window`, not `WindowGroup`: a rack is one instance. Two windows onto
         // one amplifier would be two sets of meters reading the same engine and
         // two places to change the same setting, which is a way to make a
         // control look broken — the other window's copy does not move.
         Window("Rack", id: Self.windowID) {
             RackScreen(engine: engine)
-                .task {
-                    // The App target is the only layer that knows what a scene
-                    // is, so it is the one that hands AppCore a way to ask for
-                    // its window back. The hot keys and the menu bar item both
-                    // route through here.
-                    engine.showWindow = {
-                        NSApplication.shared.activate(ignoringOtherApps: true)
-                        openWindow(id: Self.windowID)
-                    }
-                    engine.startShell()
-                }
+                .task { engine.startShell() }
         }
         // Standard chrome sat as a band of system grey across the top of a dark
         // rack and made the window read as a picture of equipment inside a
@@ -71,6 +62,21 @@ struct RackApp: App {
         }
     }
 
+    private func configureShell() -> EngineController {
+        let engine = engine
+        let openWindow = openWindow
+        engine.showWindow = {
+            NSApplication.shared.unhide(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            openWindow(id: Self.windowID)
+        }
+        delegate.configure(
+            onLaunch: { [weak engine] in engine?.startShell() },
+            onWillTerminate: { [weak engine] in engine?.flushPendingSaves() }
+        )
+        return engine
+    }
+
     /// The rack window's scene id. One constant, named once, so the scene that
     /// declares it and the call that reopens it cannot drift apart.
     private static let windowID = "rack"
@@ -85,6 +91,25 @@ struct RackApp: App {
 /// with the amplifier" are not the same event, and only `Quit` means the
 /// second one.
 final class RackAppDelegate: NSObject, NSApplicationDelegate {
+    private var hasFinishedLaunching = false
+    private var onLaunch: (@MainActor () -> Void)?
+    var onWillTerminate: (@MainActor () -> Void)?
+
+    func configure(
+        onLaunch: @escaping @MainActor () -> Void,
+        onWillTerminate: @escaping @MainActor () -> Void
+    ) {
+        self.onLaunch = onLaunch
+        self.onWillTerminate = onWillTerminate
+        if hasFinishedLaunching {
+            Task { @MainActor in onLaunch() }
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
     }
@@ -103,6 +128,9 @@ final class RackAppDelegate: NSObject, NSApplicationDelegate {
     /// from the menu bar) and whenever the screen layout itself changes under
     /// an already-open window (covers unplugging while Rack keeps running).
     func applicationDidFinishLaunching(_ notification: Notification) {
+        hasFinishedLaunching = true
+        onLaunch?()
+
         // Selector-based, not the closure form: a `Notification` carries an
         // `Any?` payload, which is not `Sendable`, and a closure captured
         // across `NotificationCenter`'s `@Sendable` callback type fights

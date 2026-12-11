@@ -1,4 +1,5 @@
 import AppKit
+import os
 import SwiftUI
 
 /// What stands in for "Rack" in the menu bar: the same VU needle mid-
@@ -29,21 +30,11 @@ public struct MenuBarGlyph: View {
     private static let displaySize = NSSize(width: 18, height: 18)
 
     private static let image: NSImage = {
-        FileHandle.standardError.write(
-            "DEBUG Bundle.main.bundlePath=\(Bundle.main.bundlePath)\n".data(using: .utf8)!
-        )
-        FileHandle.standardError.write(
-            "DEBUG Bundle.main.url(forResource:)=\(String(describing: Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png")))\n".data(using: .utf8)!
-        )
         guard let url = Bundle.main.url(forResource: "MenuBarIcon", withExtension: "png"),
               let loaded = NSImage(contentsOf: url)
         else {
-            FileHandle.standardError.write("DEBUG MenuBarIcon failed to load, using blank fallback\n".data(using: .utf8)!)
-            // No placeholder drawing here: an empty status item is a visible,
-            // debuggable symptom on its own, and a fallback glyph would just
-            // hide a packaging mistake — the icon not being copied into
-            // `Contents/Resources` — behind something that looks like it
-            // worked.
+            Logger(subsystem: "dev.rack.Rack", category: "shell")
+                .error("Could not load MenuBarIcon.png")
             return NSImage(size: displaySize)
         }
         loaded.size = displaySize

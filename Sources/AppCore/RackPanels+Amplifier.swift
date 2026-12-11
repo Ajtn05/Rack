@@ -3,8 +3,13 @@ import DesignSystem
 import SwiftUI
 
 struct AmplifierPanel: View {
-    let engine: EngineController
+    let engine: EngineController?
+    @Environment(\.theme) private var theme
     @Environment(\.openSettings) private var openSettings
+
+    init(engine: EngineController? = nil) {
+        self.engine = engine
+    }
 
     var body: some View {
         RackUnit("Amplifier", status: status) {
@@ -12,12 +17,12 @@ struct AmplifierPanel: View {
             // different corners with different styling read as two switches
             // for the same idea. Power runs the engine; whether the EQ is in
             // circuit is a question about the equalizer, and now lives there.
-            HStack(spacing: engine.theme.metrics.controlSpacing) {
+            HStack(spacing: theme.metrics.controlSpacing) {
                 SelectorRow(
                     items: [SelectorRow.Item(id: "power", label: "Power")],
-                    selection: engine.status.isRunning ? ["power"] : [],
+                    selection: engine?.status.isRunning == true ? ["power"] : [],
                     mode: .multiple
-                ) { _ in engine.toggle() }
+                ) { _ in engine?.toggle() }
 
                 SelectorRow(
                     items: [SelectorRow.Item(id: "settings", label: "Settings")],
@@ -44,22 +49,22 @@ struct AmplifierPanel: View {
             //
             // The legend lives on the readout rather than under the knob, so
             // each column is named exactly once.
-            VStack(alignment: .leading, spacing: engine.theme.metrics.tightSpacing) {
+            VStack(alignment: .leading, spacing: theme.metrics.tightSpacing) {
                 Grid(
                     // Wider than the panel's ordinary control spacing. Six
                     // controls with room to breathe reads as a row of
                     // instruments; at the tighter default spacing they crowded
                     // together like a list.
-                    horizontalSpacing: engine.theme.metrics.controlSpacing * 1.6,
-                    verticalSpacing: engine.theme.metrics.tightSpacing
+                    horizontalSpacing: theme.metrics.controlSpacing * 1.6,
+                    verticalSpacing: theme.metrics.tightSpacing
                 ) {
                     GridRow {
                         // Volume is physically the biggest control on real
                         // equipment, which is how you find it without looking.
                         RotaryControl(
-                            label: "Volume", value: engine.volume, range: 0...1,
+                            label: "Volume", value: engine?.volume ?? 0, range: 0...1,
                             size: .large, labelPlacement: .none
-                        ) { engine.volume = $0 }
+                        ) { engine?.volume = $0 }
                         .help("Overall output level.")
 
                         // Standard size rather than small: at small they read as
@@ -67,33 +72,33 @@ struct AmplifierPanel: View {
                         // visibly secondary to Volume, but no longer the
                         // smallest thing in the row.
                         RotaryControl(
-                            label: "Balance", value: engine.balance, range: -1...1,
+                            label: "Balance", value: engine?.balance ?? 0, range: -1...1,
                             detentAtCentre: true, size: .standard, labelPlacement: .none
-                        ) { engine.balance = $0 }
+                        ) { engine?.balance = $0 }
                         .help("Left/right balance. Centre is even.")
 
                         RotaryControl(
-                            label: "Preamp", value: engine.preampDecibels,
-                            range: engine.gainRange, detentAtCentre: true,
+                            label: "Preamp", value: engine?.preampDecibels ?? 0,
+                            range: (-EQBank.maximumGainDecibels...EQBank.maximumGainDecibels), detentAtCentre: true,
                             size: .standard, labelPlacement: .none
-                        ) { engine.preampDecibels = $0 }
+                        ) { engine?.preampDecibels = $0 }
                         .help("Gain applied before the tone controls, in dB.")
 
                         // Bass and treble shelves, separate from the graphic
                         // EQ. Most people reach for these two before the
                         // ten-band fader bank.
                         RotaryControl(
-                            label: "Bass", value: engine.toneBassDecibels,
+                            label: "Bass", value: engine?.toneBassDecibels ?? 0,
                             range: (-DSPParameters.toneMaximumDecibels...DSPParameters.toneMaximumDecibels), detentAtCentre: true,
                             size: .standard, variant: .secondary, labelPlacement: .none
-                        ) { engine.toneBassDecibels = $0 }
+                        ) { engine?.toneBassDecibels = $0 }
                         .help("Low-shelf tone control, in dB.")
 
                         RotaryControl(
-                            label: "Treble", value: engine.toneTrebleDecibels,
+                            label: "Treble", value: engine?.toneTrebleDecibels ?? 0,
                             range: (-DSPParameters.toneMaximumDecibels...DSPParameters.toneMaximumDecibels), detentAtCentre: true,
                             size: .standard, variant: .secondary, labelPlacement: .none
-                        ) { engine.toneTrebleDecibels = $0 }
+                        ) { engine?.toneTrebleDecibels = $0 }
                         .help("High-shelf tone control, in dB.")
 
                         // BOOST replaces Loudness: a depth control rather than
@@ -101,10 +106,10 @@ struct AmplifierPanel: View {
                         // binary — it was a switch pretending a continuous
                         // amount was one of two states.
                         RotaryControl(
-                            label: "Boost", value: engine.boostDepthDecibels,
+                            label: "Boost", value: engine?.boostDepthDecibels ?? 0,
                             range: (0...DSPParameters.boostMaximumDepthDecibels),
                             size: .standard, variant: .secondary, labelPlacement: .none
-                        ) { engine.boostDepthDecibels = $0 }
+                        ) { engine?.boostDepthDecibels = $0 }
                         .help("Loudness-style bass and treble contour depth.")
                     }
 
@@ -114,23 +119,23 @@ struct AmplifierPanel: View {
                         // it is where the volume control is set. On screen beside a
                         // PEAK of −9.7 it claimed an output of −0.0, and a level
                         // cannot exceed its own peak.
-                        LabelledReadout(
-                            "Volume", Readout(engine.volumeDisplay, unit: "dB", characterCount: 5)
+                        AmplifierReadout(
+                            "Volume", value: engine?.volumeDisplay, widthSample: "88888", unit: "dB"
                         )
-                        LabelledReadout(
-                            "Balance", Readout(engine.balanceDisplay, characterCount: 5)
+                        AmplifierReadout(
+                            "Balance", value: engine?.balanceDisplay, widthSample: "R 100"
                         )
-                        LabelledReadout(
-                            "Preamp", Readout(engine.preampDisplay, unit: "dB", characterCount: 5)
+                        AmplifierReadout(
+                            "Preamp", value: engine?.preampDisplay, widthSample: "88888", unit: "dB"
                         )
-                        LabelledReadout(
-                            "Bass", Readout(engine.toneBassDisplay, unit: "dB", characterCount: 5)
+                        AmplifierReadout(
+                            "Bass", value: engine?.toneBassDisplay, widthSample: "88888", unit: "dB"
                         )
-                        LabelledReadout(
-                            "Treble", Readout(engine.toneTrebleDisplay, unit: "dB", characterCount: 5)
+                        AmplifierReadout(
+                            "Treble", value: engine?.toneTrebleDisplay, widthSample: "88888", unit: "dB"
                         )
-                        LabelledReadout(
-                            "Boost", Readout(engine.boostDepthDisplay, unit: "dB", characterCount: 5)
+                        AmplifierReadout(
+                            "Boost", value: engine?.boostDepthDisplay, widthSample: "88.8", unit: "dB"
                         )
                     }
                 }
@@ -141,21 +146,21 @@ struct AmplifierPanel: View {
                 // Boost from ever raising the peak level, and the readout
                 // beside it says by how much — so the behaviour is never a
                 // mystery, and never invisible when it is doing nothing.
-                HStack(spacing: engine.theme.metrics.controlSpacing) {
+                HStack(spacing: theme.metrics.controlSpacing) {
                     SelectorRow(
                         items: [SelectorRow.Item(id: "toneDefeat", label: "Tone Defeat")],
-                        selection: engine.isToneDefeated ? ["toneDefeat"] : [],
+                        selection: engine?.isToneDefeated == true ? ["toneDefeat"] : [],
                         mode: .multiple
-                    ) { _ in engine.isToneDefeated.toggle() }
+                    ) { _ in engine?.isToneDefeated.toggle() }
 
                     SelectorRow(
                         items: [SelectorRow.Item(id: "headroom", label: "Auto Headroom")],
-                        selection: engine.isHeadroomCompensationEnabled ? ["headroom"] : [],
+                        selection: engine?.isHeadroomCompensationEnabled == true ? ["headroom"] : [],
                         mode: .multiple
-                    ) { _ in engine.isHeadroomCompensationEnabled.toggle() }
+                    ) { _ in engine?.isHeadroomCompensationEnabled.toggle() }
 
-                    LabelledReadout(
-                        "Cut", Readout(engine.headroomCompensationDisplay, unit: "dB", characterCount: 4)
+                    AmplifierReadout(
+                        "Cut", value: engine?.headroomCompensationDisplay, widthSample: "88888", unit: "dB", characterCount: 4
                     )
 
                     Spacer(minLength: 0)
@@ -171,6 +176,39 @@ struct AmplifierPanel: View {
     /// same fact in three places, and the only one of the three that could not
     /// be acted on.
     private var status: String? {
-        engine.status.isRunning ? nil : engine.status.displayName
+        guard let status = engine?.status else { return "STARTING" }
+        return status.isRunning ? nil : status.displayName
+    }
+}
+
+
+/// Reserves the same width for the live and measurement panels. Even with
+/// tabular digits, spaces and signs have their own widths in proportional faces.
+private struct AmplifierReadout: View {
+    let label: String
+    let value: String?
+    let widthSample: String
+    let unit: String?
+    let characterCount: Int
+
+    init(
+        _ label: String, value: String?, widthSample: String,
+        unit: String? = nil, characterCount: Int = 5
+    ) {
+        self.label = label
+        self.value = value
+        self.widthSample = widthSample
+        self.unit = unit
+        self.characterCount = characterCount
+    }
+
+    var body: some View {
+        LabelledReadout(label, Readout(widthSample, unit: unit, characterCount: characterCount))
+            .hidden()
+            .overlay(alignment: .leading) {
+                if let value {
+                    LabelledReadout(label, Readout(value, unit: unit, characterCount: characterCount))
+                }
+            }
     }
 }

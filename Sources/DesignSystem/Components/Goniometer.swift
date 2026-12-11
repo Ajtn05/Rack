@@ -91,9 +91,9 @@ public struct Goniometer: View {
         // its siblings in the panel's stack leave behind.
         .frame(height: theme.metrics.graphHeight)
         // No implicit animation. Each poll's window is a fresh picture, not
-        // an interpolation from the last one — the same reasoning
-        // `LevelMeter` documents for its own ballistics.
-        .animation(nil, value: points)
+        // an interpolation from the last one — clearing the transaction
+        // directly also skips an O(N) array comparison on every frame.
+        .transaction { $0.animation = nil }
     }
 
     private let dotRadius: CGFloat = 1.1

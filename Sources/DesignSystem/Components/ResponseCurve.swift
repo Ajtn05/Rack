@@ -91,32 +91,23 @@ public struct ResponseCurve: View {
     }
 
     public var body: some View {
-        GeometryReader { proxy in
-            let size = proxy.size
-            ZStack(alignment: .topLeading) {
-                ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
-                    ruleView(rule, in: size)
-                }
-                ForEach(Array(gridlines.enumerated()), id: \.offset) { _, gridline in
-                    gridlineView(gridline, in: size)
-                }
-                trace(in: size)
-                    .stroke(
-                        isDimmed ? theme.colors.controlIdle : theme.colors.readoutForeground,
-                        style: StrokeStyle(
-                            lineWidth: theme.metrics.traceWidth,
-                            lineCap: .round,
-                            lineJoin: .round
-                        )
+        Canvas(opaque: false) { context, size in
+            draw(in: &context, size: size)
+        }
+        .overlay {
+            if hasLabels {
+                GeometryReader { proxy in
+                    ResponseCurveLabels(
+                        size: proxy.size,
+                        gridlines: gridlines,
+                        rules: rules,
+                        range: range,
+                        themeID: theme.id,
+                        isLight: theme.chrome.isLight
                     )
-                    // Clipped rather than clamped. A curve that runs off the
-                    // top of the plot has run off the top of the plot, and
-                    // flattening it against the edge would draw a shelf that
-                    // is not there.
-                    //
-                    // Only the trace. Clipping the whole view took the legends
-                    // with it and cut the outermost one in half.
-                    .clipShape(RoundedRectangle(cornerRadius: theme.chrome.cornerRadius))
+                    .equatable()
+                }
+                .allowsHitTesting(false)
             }
         }
         .frame(height: theme.metrics.graphHeight)
@@ -125,6 +116,10 @@ public struct ResponseCurve: View {
     }
 
     // MARK: - Pieces
+
+    private var hasLabels: Bool {
+        gridlines.contains { $0.label != nil } || rules.contains { $0.label != nil }
+    }
 
     /// The plot's own face — skipped entirely in overlay mode, where the view
     /// underneath (a `SpectrumBars`, so far) already draws one and a second
@@ -145,54 +140,66 @@ public struct ResponseCurve: View {
         }
     }
 
-    private func gridlineView(_ gridline: Gridline, in size: CGSize) -> some View {
-        let x = self.x(gridline.position, in: size)
-        return ZStack(alignment: .topLeading) {
-            Path { path in
-                path.move(to: CGPoint(x: x, y: 0))
-                path.addLine(to: CGPoint(x: x, y: size.height))
-            }
-            .stroke(theme.colors.readoutDim, lineWidth: hairline)
+    private func draw(in context: inout GraphicsContext, size: CGSize) {
+        guard size.width > 0, size.height > 0 else { return }
 
-            if let label = gridline.label {
-                legend(label)
-                    // A label on the outermost gridline is centred on the edge
-                    // of the plot, so half of it hangs outside — which is how
-                    // the top of the range lost its right-hand half. Pinned to
-                    // the inside of whichever edge it belongs to instead, and
-                    // centred only when it is safely in the middle.
-                    .frame(width: size.width, alignment: edgeAlignment(gridline.position))
-                    .padding(.horizontal, theme.metrics.tightSpacing)
-                    .position(
-                        x: isNearEdge(gridline.position) ? size.width / 2 : x,
-                        y: size.height - theme.metrics.tightSpacing
-                    )
+        let line = hairline
+
+        if !rules.isEmpty {
+            var regularRules = Path()
+            var emphasisedRules = Path()
+            for rule in rules {
+                let yPos = Self.y(rule.value, range: range, in: size)
+                if rule.isEmphasised {
+                    emphasisedRules.move(to: CGPoint(x: 0, y: yPos))
+                    emphasisedRules.addLine(to: CGPoint(x: size.width, y: yPos))
+                } else {
+                    regularRules.move(to: CGPoint(x: 0, y: yPos))
+                    regularRules.addLine(to: CGPoint(x: size.width, y: yPos))
+                }
+            }
+            if !regularRules.isEmpty {
+                context.stroke(regularRules, with: .color(theme.colors.readoutDim), lineWidth: line)
+            }
+            if !emphasisedRules.isEmpty {
+                context.stroke(emphasisedRules, with: .color(theme.colors.labelSecondary), lineWidth: line)
             }
         }
-    }
 
-    private func ruleView(_ rule: Rule, in size: CGSize) -> some View {
-        let y = self.y(rule.value, in: size)
-        return ZStack(alignment: .topLeading) {
-            Path { path in
-                path.move(to: CGPoint(x: 0, y: y))
-                path.addLine(to: CGPoint(x: size.width, y: y))
+        if !gridlines.isEmpty {
+            var gridPath = Path()
+            for gridline in gridlines {
+                let xPos = Self.x(gridline.position, in: size)
+                gridPath.move(to: CGPoint(x: xPos, y: 0))
+                gridPath.addLine(to: CGPoint(x: xPos, y: size.height))
             }
-            .stroke(
-                rule.isEmphasised ? theme.colors.labelSecondary : theme.colors.readoutDim,
-                lineWidth: hairline
+            context.stroke(gridPath, with: .color(theme.colors.readoutDim), lineWidth: line)
+        }
+
+        guard !points.isEmpty else { return }
+
+        // Clipped rather than clamped. A curve that runs off the top of the
+        // plot has run off the top of the plot, and flattening it against the
+        // edge would draw a shelf that is not there.
+        //
+        // Only the trace is clipped inside Canvas; labels stay outside this
+        // clip so outermost legends are never cut in half.
+        let corner = theme.chrome.cornerRadius
+        let bounds = CGRect(origin: .zero, size: size)
+        let clipPath = corner > 0
+            ? Path(roundedRect: bounds, cornerRadius: corner)
+            : Path(bounds)
+        context.clip(to: clipPath)
+
+        context.stroke(
+            trace(in: size),
+            with: .color(isDimmed ? theme.colors.controlIdle : theme.colors.readoutForeground),
+            style: StrokeStyle(
+                lineWidth: theme.metrics.traceWidth,
+                lineCap: .round,
+                lineJoin: .round
             )
-
-            if let label = rule.label {
-                legend(label)
-                    .padding(.leading, theme.metrics.tightSpacing)
-                    // A full-width frame centred on the plot, with the text
-                    // pinned to its leading edge: the only way to place a label
-                    // against an edge without knowing how wide it renders.
-                    .frame(width: size.width, alignment: .leading)
-                    .position(x: size.width / 2, y: y - theme.metrics.tightSpacing)
-            }
-        }
+        )
     }
 
     private func trace(in size: CGSize) -> Path {
@@ -200,8 +207,8 @@ public struct ResponseCurve: View {
             var started = false
             for point in points {
                 let location = CGPoint(
-                    x: x(point.position, in: size),
-                    y: y(point.value, in: size)
+                    x: Self.x(point.position, in: size),
+                    y: Self.y(point.value, range: range, in: size)
                 )
                 guard location.x.isFinite, location.y.isFinite else { continue }
                 if started {
@@ -215,6 +222,86 @@ public struct ResponseCurve: View {
     }
 
     // MARK: - Geometry
+
+    /// The thinnest line that still draws. Borderless skins set
+    /// `chrome.borderWidth` to zero, and a gridline of zero width is not a
+    /// gridline.
+    private var hairline: CGFloat { max(theme.chrome.borderWidth, 1) }
+
+    fileprivate static func x(_ position: Double, in size: CGSize) -> CGFloat {
+        size.width * CGFloat(min(max(position, 0), 1))
+    }
+
+    fileprivate static func y(
+        _ value: Double,
+        range: ClosedRange<Double>,
+        in size: CGSize
+    ) -> CGFloat {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0 else { return size.height / 2 }
+        // Held to one plot-height either side of the range. Far enough out to
+        // be clipped away, near enough that a value pinned to a floor does not
+        // hand the rasteriser a coordinate in the millions.
+        let bounded = min(max(value, range.lowerBound - span), range.upperBound + span)
+        let fraction = (bounded - range.lowerBound) / span
+        return size.height * CGFloat(1 - fraction)
+    }
+}
+
+/// Static axis legends for `ResponseCurve`, isolated via `Equatable` so live
+/// trace updates never re-diff label views.
+private struct ResponseCurveLabels: View, Equatable {
+    @Environment(\.theme) private var theme
+
+    let size: CGSize
+    let gridlines: [ResponseCurve.Gridline]
+    let rules: [ResponseCurve.Rule]
+    let range: ClosedRange<Double>
+    let themeID: String
+    let isLight: Bool
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.size == rhs.size
+            && lhs.gridlines == rhs.gridlines
+            && lhs.rules == rhs.rules
+            && lhs.range == rhs.range
+            && lhs.themeID == rhs.themeID
+            && lhs.isLight == rhs.isLight
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
+                if let label = rule.label {
+                    let yPos = ResponseCurve.y(rule.value, range: range, in: size)
+                    legend(label)
+                        .padding(.leading, theme.metrics.tightSpacing)
+                        // A full-width frame centred on the plot, with the text
+                        // pinned to its leading edge: the only way to place a label
+                        // against an edge without knowing how wide it renders.
+                        .frame(width: size.width, alignment: .leading)
+                        .position(x: size.width / 2, y: yPos - theme.metrics.tightSpacing)
+                }
+            }
+
+            ForEach(Array(gridlines.enumerated()), id: \.offset) { _, gridline in
+                if let label = gridline.label {
+                    let xPos = ResponseCurve.x(gridline.position, in: size)
+                    legend(label)
+                        // A label on the outermost gridline is centred on the edge
+                        // of the plot, so half of it hangs outside — pinned to the
+                        // inside of whichever edge it belongs to instead, and centred
+                        // only when safely in the middle.
+                        .frame(width: size.width, alignment: edgeAlignment(gridline.position))
+                        .padding(.horizontal, theme.metrics.tightSpacing)
+                        .position(
+                            x: isNearEdge(gridline.position) ? size.width / 2 : xPos,
+                            y: size.height - theme.metrics.tightSpacing
+                        )
+                }
+            }
+        }
+    }
 
     /// A legend on the plot. One line, always, at its natural width.
     ///
@@ -241,26 +328,6 @@ public struct ResponseCurve: View {
         if position < Self.edgeThreshold { return .leading }
         if position > 1 - Self.edgeThreshold { return .trailing }
         return .center
-    }
-
-    /// The thinnest line that still draws. Borderless skins set
-    /// `chrome.borderWidth` to zero, and a gridline of zero width is not a
-    /// gridline.
-    private var hairline: CGFloat { max(theme.chrome.borderWidth, 1) }
-
-    private func x(_ position: Double, in size: CGSize) -> CGFloat {
-        size.width * CGFloat(min(max(position, 0), 1))
-    }
-
-    private func y(_ value: Double, in size: CGSize) -> CGFloat {
-        let span = range.upperBound - range.lowerBound
-        guard span > 0 else { return size.height / 2 }
-        // Held to one plot-height either side of the range. Far enough out to
-        // be clipped away, near enough that a value pinned to a floor does not
-        // hand the rasteriser a coordinate in the millions.
-        let bounded = min(max(value, range.lowerBound - span), range.upperBound + span)
-        let fraction = (bounded - range.lowerBound) / span
-        return size.height * CGFloat(1 - fraction)
     }
 }
 

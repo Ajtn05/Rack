@@ -10,20 +10,20 @@ struct DiagnosticsPanel: View {
             VStack(alignment: .leading, spacing: engine.theme.metrics.tightSpacing) {
                 HStack(spacing: engine.theme.metrics.controlSpacing) {
                     labelled("Rate", Readout(sampleRateValue, unit: "Hz", characterCount: 6))
-                    labelled("Buffer", Readout("\(engine.readout.averageBufferFrames)", characterCount: 4))
+                    labelled("Buffer", Readout("\(engine.counters.averageBufferFrames)", characterCount: 4))
                     // Named for what it is. It was labelled "Start", which
                     // reads as latency and is not — round-trip IO latency is
                     // the number worth showing and is not wired up yet.
                     labelled("Rebuild", Readout(startMilliseconds, unit: "ms", characterCount: 4))
                 }
                 HStack(spacing: engine.theme.metrics.controlSpacing) {
-                    labelled("Silent", Readout("\(engine.readout.silentBuffers)", characterCount: 4))
-                    labelled("Mismatch", Readout("\(engine.readout.mismatchedBuffers)", characterCount: 4))
+                    labelled("Silent", Readout("\(engine.counters.silentBuffers)", characterCount: 4))
+                    labelled("Mismatch", Readout("\(engine.counters.mismatchedBuffers)", characterCount: 4))
                     labelled(
                         "Faults",
                         Readout(
-                            "\(engine.readout.dspFaults)", characterCount: 4,
-                            isEmphasised: engine.readout.dspFaults > 0
+                            "\(engine.counters.dspFaults)", characterCount: 4,
+                            isEmphasised: engine.counters.dspFaults > 0
                         )
                     )
                 }
@@ -38,10 +38,10 @@ struct DiagnosticsPanel: View {
                 // do not already answer between them, and an eight-digit number
                 // that changes every poll is the most restless thing on a panel
                 // otherwise made of settled ones. `framesRendered` is still
-                // carried in `EngineReadout` — `averageBufferFrames` is computed
+                // carried in `EngineCounters` — `averageBufferFrames` is computed
                 // from it — it is simply no longer shown on its own.
                 HStack(spacing: engine.theme.metrics.controlSpacing) {
-                    labelled("IOProcs", Readout("\(engine.readout.buffersRendered)", characterCount: 8))
+                    labelled("IOProcs", Readout("\(engine.counters.buffersRendered)", characterCount: 8))
                 }
                 if let detail = engine.errorDetail {
                     Text(detail)

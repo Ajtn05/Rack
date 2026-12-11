@@ -55,16 +55,17 @@ public struct BeatMeter: Equatable, Sendable {
     ///   - elapsed: seconds since the last update.
     public mutating func update(bassDecibels: Double, elapsed: Double) {
         guard elapsed > 0 else { return }
-        let level = bassDecibels.isFinite ? bassDecibels : Self.silenceFloorDecibels
+        let floor = Self.silenceFloorDecibels
+        let level = bassDecibels.isFinite ? max(bassDecibels, floor) : floor
 
         let averageAlpha = 1 - exp(-elapsed / Self.averageTimeConstant)
         runningAverageDecibels += (level - runningAverageDecibels) * averageAlpha
 
         if refractoryRemaining > 0 {
-            refractoryRemaining -= elapsed
+            refractoryRemaining = max(refractoryRemaining - elapsed, 0)
         }
 
-        let isHit = refractoryRemaining <= 0
+        let isHit = level > floor && refractoryRemaining == 0
             && level - runningAverageDecibels >= Self.onsetMarginDecibels
         if isHit {
             refractoryRemaining = Self.refractorySeconds
@@ -74,6 +75,10 @@ public struct BeatMeter: Equatable, Sendable {
         let timeConstant = isHit ? Self.attackTimeConstant : Self.releaseTimeConstant
         let alpha = 1 - exp(-elapsed / timeConstant)
         position = min(max(position + (target - position) * alpha, 0), 1)
+        if !isHit, position < 1e-4 { position = 0 }
+        if level == floor, position == 0, refractoryRemaining == 0 {
+            runningAverageDecibels = floor
+        }
     }
 
     /// Drop back to silence — on stop, or on leaving the mode, so the needle

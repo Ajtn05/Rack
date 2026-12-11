@@ -121,21 +121,19 @@ public struct Readout: View {
 
     public var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: theme.metrics.tightSpacing) {
-            Text(paddedValue)
-                .foregroundStyle(
-                    isEmphasised
-                        ? theme.colors.controlActive
-                        : theme.colors.readoutForeground
-                )
-                .shadow(
-                    color: hasGlow ? theme.colors.displayGlow : .clear,
-                    radius: hasGlow ? theme.metrics.displayGlowRadius : 0
-                )
-                .font(theme.typography.readout)
-                // Tabular figures, so a counting value does not resize and
-                // twitch everything beside it.
-                .monospacedDigit()
-                .fixedSize()
+            glowing(
+                Text(paddedValue)
+                    .foregroundStyle(
+                        isEmphasised
+                            ? theme.colors.controlActive
+                            : theme.colors.readoutForeground
+                    )
+            )
+            .font(theme.typography.readout)
+            // Tabular figures, so a counting value does not resize and
+            // twitch everything beside it.
+            .monospacedDigit()
+            .fixedSize()
 
             if let unit {
                 Text(unit)
@@ -151,6 +149,16 @@ public struct Readout: View {
         .padding(.horizontal, platePadding.horizontal)
         .padding(.vertical, platePadding.vertical)
         .background(readoutBackground)
+    }
+
+    @ViewBuilder
+    private func glowing(_ view: some View) -> some View {
+        let radius = theme.metrics.displayGlowRadius
+        if hasGlow, radius > 0, theme.colors.displayGlow != .clear {
+            view.shadow(color: theme.colors.displayGlow, radius: radius)
+        } else {
+            view
+        }
     }
 
     /// How much glass shows around the value.

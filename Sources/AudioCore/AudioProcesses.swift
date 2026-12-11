@@ -44,6 +44,52 @@ public struct AudioProcessInfo: Identifiable, Equatable, Sendable {
 
 /// Enumerates the processes Core Audio can tap.
 public enum AudioProcesses {
+    private struct Metadata: Sendable {
+        let processID: pid_t
+        let bundleID: String?
+        let displayName: String
+    }
+
+    private final class MetadataCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [AudioObjectID: Metadata] = [:]
+        private var generation: UInt64 = 0
+
+        func snapshotAndPrune(
+            keeping liveObjectIDs: [AudioObjectID]
+        ) -> (entries: [AudioObjectID: Metadata], generation: UInt64) {
+            let liveSet = Set(liveObjectIDs)
+            lock.lock()
+            defer { lock.unlock() }
+            entries = entries.filter { liveSet.contains($0.key) }
+            return (entries, generation)
+        }
+
+        func merge(_ newlyResolved: [AudioObjectID: Metadata], expectedGeneration: UInt64) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == expectedGeneration else { return }
+            for (objectID, metadata) in newlyResolved {
+                entries[objectID] = metadata
+            }
+        }
+
+        func invalidate() {
+            lock.lock()
+            entries.removeAll()
+            generation &+= 1
+            lock.unlock()
+        }
+    }
+
+    private static let cache = MetadataCache()
+
+    /// Clear cached process metadata when `kAudioHardwarePropertyProcessObjectList`
+    /// changes so reused Core Audio object IDs cannot keep stale metadata.
+    static func invalidateMetadataCache() {
+        cache.invalidate()
+    }
+
     /// Every process object the system currently knows about.
     ///
     /// Includes processes that are not making a sound right now; filter on
@@ -61,7 +107,37 @@ public enum AudioProcesses {
             return []
         }
 
-        return objectIDs.compactMap(info(for:))
+        let (cachedSnapshot, generation) = cache.snapshotAndPrune(keeping: objectIDs)
+        var newlyResolved: [AudioObjectID: Metadata] = [:]
+        var results: [AudioProcessInfo] = []
+        results.reserveCapacity(objectIDs.count)
+
+        for objectID in objectIDs {
+            let metadata: Metadata
+            if let cached = cachedSnapshot[objectID] {
+                metadata = cached
+            } else if let fetched = fetchMetadata(for: objectID) {
+                metadata = fetched
+                newlyResolved[objectID] = fetched
+            } else {
+                continue
+            }
+
+            results.append(
+                AudioProcessInfo(
+                    objectID: objectID,
+                    processID: metadata.processID,
+                    bundleID: metadata.bundleID,
+                    displayName: metadata.displayName,
+                    isPlaying: isRunningOutput(objectID)
+                )
+            )
+        }
+
+        if !newlyResolved.isEmpty {
+            cache.merge(newlyResolved, expectedGeneration: generation)
+        }
+        return results
     }
 
     /// Read what we can about one process object.
@@ -70,6 +146,18 @@ public enum AudioProcesses {
     /// already stale — the list and the objects in it can disagree, because a
     /// process may exit between the two reads.
     public static func info(for objectID: AudioObjectID) -> AudioProcessInfo? {
+        guard let metadata = fetchMetadata(for: objectID) else { return nil }
+
+        return AudioProcessInfo(
+            objectID: objectID,
+            processID: metadata.processID,
+            bundleID: metadata.bundleID,
+            displayName: metadata.displayName,
+            isPlaying: isRunningOutput(objectID)
+        )
+    }
+
+    private static func fetchMetadata(for objectID: AudioObjectID) -> Metadata? {
         guard
             let processID: pid_t = try? AudioProperty.read(
                 objectID,
@@ -78,25 +166,27 @@ public enum AudioProcesses {
             )
         else { return nil }
 
-        let bundleID = try? AudioProperty.readString(
+        let rawBundleID = try? AudioProperty.readString(
             objectID,
             AudioProperty.address(kAudioProcessPropertyBundleID),
             context: "reading a process bundle ID"
         )
+        let bundleID = rawBundleID.flatMap { $0.isEmpty ? nil : $0 }
 
+        return Metadata(
+            processID: processID,
+            bundleID: bundleID,
+            displayName: displayName(bundleID: bundleID, processID: processID)
+        )
+    }
+
+    private static func isRunningOutput(_ objectID: AudioObjectID) -> Bool {
         let isPlaying: UInt32 = (try? AudioProperty.read(
             objectID,
             AudioProperty.address(kAudioProcessPropertyIsRunningOutput),
             context: "reading whether a process is playing"
         )) ?? 0
-
-        return AudioProcessInfo(
-            objectID: objectID,
-            processID: processID,
-            bundleID: bundleID.flatMap { $0.isEmpty ? nil : $0 },
-            displayName: displayName(bundleID: bundleID, processID: processID),
-            isPlaying: isPlaying != 0
-        )
+        return isPlaying != 0
     }
 
     /// A name a person can recognise.

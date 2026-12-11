@@ -123,10 +123,20 @@ public struct SpectrumBallistics: Equatable, Sendable {
 
     public init() {}
 
+    var isAtRest: Bool {
+        levels.allSatisfy { $0 == 0 } && holds.allSatisfy { $0 == 0 }
+    }
+
     /// Fold in a freshly published frame.
     public mutating func update(bandsDecibels: [Float], elapsed: Double) {
         guard !bandsDecibels.isEmpty else {
             reset()
+            return
+        }
+
+        if levels.count == bandsDecibels.count,
+           bandsDecibels.allSatisfy({ Double($0) <= Self.floorDecibels }),
+           isAtRest {
             return
         }
 

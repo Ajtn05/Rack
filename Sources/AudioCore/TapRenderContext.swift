@@ -51,9 +51,8 @@ struct TapRenderContext {
     /// peaks are, so interleaved and deinterleaved buffer layouts never need
     /// reconciling into one shared frame count.
     ///
-    /// Written only by the audio thread, which is why a plain load-add-store
-    /// is safe here without a compare-exchange loop: nothing else ever writes
-    /// these. `drainVU()` subtracts its last coherent snapshot instead of
+    /// Published by the audio thread from its local running totals.
+    /// `drainVU()` subtracts its last coherent snapshot instead of
     /// resetting shared memory while a render may be adding to it.
     var vuMagnitudeSumLeftBits = RackAtomicU64()
     var vuMagnitudeSumRightBits = RackAtomicU64()
@@ -76,9 +75,14 @@ struct TapRenderContext {
     /// thread is updating it. Every total is atomic too, so an overlapping
     /// read is safe even when the reader rejects that snapshot.
     var meterVersion = RackAtomicU64()
-    // Single control-side reader only; the audio thread never touches these.
-    var lastVUTotals = MeterTotals()
-    var lastCorrelationTotals = MeterTotals()
+    // Sole audio-thread writer. No shared loads are needed to accumulate.
+    var localMeterTotals = MeterTotals()
+    var localMeterVersion: UInt64 = 0
+
+    // The single control-side reader owns these drain baselines.
+    var lastMeterSnapshot = MeterBaselines()
+
+    var correlationEnabled = RackAtomicBool(_storage: true)
 
     /// Times the chain produced something that was not a finite number and
     /// the panic bypass was engaged automatically.
@@ -112,6 +116,7 @@ struct TapRenderContext {
     /// The howl detector's envelopes and its current cut. Audio thread only,
     /// like every other envelope here. See `Feedback.swift`.
     var feedback = FeedbackGuardState()
+    var feedbackWasActive = false
 
     /// How far the microphone is currently being ducked, in dB, published for
     /// a lamp and a readout — the same "raw `Float` bits, last write wins"
@@ -232,14 +237,9 @@ extension UnsafeMutablePointer<TapRenderContext> {
     /// window: an idle channel is silence, not an undefined average.
     func drainVU() -> (leftAverage: Float, rightAverage: Float) {
         guard let totals = meterSnapshot() else { return (0, 0) }
-        let previous = pointee.lastVUTotals
-        pointee.lastVUTotals = totals
-        let countLeft = totals.leftCount &- previous.leftCount
-        let countRight = totals.rightCount &- previous.rightCount
-        return (
-            countLeft > 0 ? Float((totals.leftMagnitude - previous.leftMagnitude) / Double(countLeft)) : 0,
-            countRight > 0 ? Float((totals.rightMagnitude - previous.rightMagnitude) / Double(countRight)) : 0
-        )
+        let previous = pointee.lastMeterSnapshot.vu
+        pointee.lastMeterSnapshot.vu = totals
+        return totals.vu(since: previous)
     }
 
     /// Read the phase-correlation coefficient for the window since the last
@@ -254,13 +254,22 @@ extension UnsafeMutablePointer<TapRenderContext> {
     /// evidence at all.
     func drainCorrelation() -> Float {
         guard let totals = meterSnapshot() else { return 0 }
-        let previous = pointee.lastCorrelationTotals
-        pointee.lastCorrelationTotals = totals
-        let sumLR = totals.lr - previous.lr
-        let sumLL = totals.ll - previous.ll
-        let sumRR = totals.rr - previous.rr
-        guard sumLL > 0, sumRR > 0 else { return 0 }
-        return Float(min(max(sumLR / (sumLL * sumRR).squareRoot(), -1), 1))
+        let previous = pointee.lastMeterSnapshot.correlation
+        pointee.lastMeterSnapshot.correlation = totals
+        return totals.correlation(since: previous)
+    }
+
+    /// Drain VU and phase correlation against the same published render.
+    func drainMeters() -> (vuLeft: Float, vuRight: Float, correlation: Float) {
+        guard let totals = meterSnapshot() else { return (0, 0, 0) }
+        let previous = pointee.lastMeterSnapshot
+        pointee.lastMeterSnapshot = MeterBaselines(vu: totals, correlation: totals)
+        let vu = totals.vu(since: previous.vu)
+        return (vu.leftAverage, vu.rightAverage, totals.correlation(since: previous.correlation))
+    }
+
+    func setCorrelationEnabled(_ enabled: Bool) {
+        rack_bool_store(&pointee.correlationEnabled, enabled)
     }
 
     /// The compressor's gain reduction right now, in dB, always ≥ 0. Not a
@@ -334,7 +343,8 @@ func rackRender(
 
     // Before anything is read, so nothing this buffer produces is built on
     // half-cleared state.
-    if rack_bool_exchange_ordered(&context.pointee.resetRequested, false) {
+    if rack_bool_load(&context.pointee.resetRequested),
+       rack_bool_exchange_ordered(&context.pointee.resetRequested, false) {
         rackResetRunningState(context: context)
     }
 
@@ -381,6 +391,12 @@ func rackRender(
         rackResetRunningState(context: context, block: block)
     }
 
+    if context.pointee.feedbackWasActive, block?.pointee.feedback.isActive != true {
+        context.pointee.feedback.reset()
+        context.pointee.feedbackWasActive = false
+        rack_u32_store(&context.pointee.feedbackDuckBits, 0)
+    }
+
     // With per-application taps the aggregate presents one input stream per
     // tap, and they have to be summed with individual gains rather than
     // copied. The single-stream path below is left exactly as it was: it is
@@ -390,8 +406,8 @@ func rackRender(
         context: context, block: block, input: inputBuffers, output: outputBuffers
     ) {
         rack_u64_add(&context.pointee.framesRendered, mixed)
-        rackApplyChain(context: context, block: block, buffers: outputBuffers)
-        rackMeasureAndCapture(context: context, buffers: outputBuffers)
+        let limiterBlock = rackApplyChain(context: context, block: block, buffers: outputBuffers) ? block : nil
+        rackMeasureAndCapture(context: context, buffers: outputBuffers, limiterBlock: limiterBlock)
         return
     }
 
@@ -449,10 +465,13 @@ func rackRender(
         index += 1
     }
 
-    if let block {
-        rackApplyChain(context: context, block: block, buffers: outputBuffers)
+    let limiterBlock: UnsafeMutablePointer<DSPBlock>?
+    if let block, rackApplyChain(context: context, block: block, buffers: outputBuffers) {
+        limiterBlock = block
+    } else {
+        limiterBlock = nil
     }
-    rackMeasureAndCapture(context: context, buffers: outputBuffers)
+    rackMeasureAndCapture(context: context, buffers: outputBuffers, limiterBlock: limiterBlock)
 
     rack_u64_add(&context.pointee.framesRendered, framesThisPass)
     if !sawAnyInput { rack_u64_add(&context.pointee.silentBuffers, 1) }
@@ -477,9 +496,8 @@ func rackRender(
 /// 12 dB of reduction earned from the old stream would spend its whole release
 /// time getting off the new one's first note.
 ///
-/// Realtime-safe: `silence()` is a memset over already-allocated lines, which
-/// is what `rackProcessReverb` already does on this thread when an effect
-/// wakes from idle. Nothing here allocates.
+/// Realtime-safe: `silence()` invalidates the old contents by resetting line
+/// metadata, as when a send wakes from idle. Nothing here allocates.
 @inline(__always)
 private func rackResetRunningState(
     context: UnsafeMutablePointer<TapRenderContext>,
@@ -496,6 +514,7 @@ private func rackResetRunningState(
     context.pointee.compressorEnvelopeDb = 0
     context.pointee.limiterGain = 1
     context.pointee.feedback.reset()
+    context.pointee.feedbackWasActive = false
     rack_u32_store(&context.pointee.feedbackDuckBits, Float(0).bitPattern)
     rack_u32_store(&context.pointee.compressorReductionBits, Float(0).bitPattern)
     rack_u32_store(&context.pointee.limiterReductionBits, Float(0).bitPattern)
@@ -504,15 +523,14 @@ private func rackResetRunningState(
 /// Apply the full DSP chain to the output buffers, in the amplifier's fixed
 /// order. The bypass test the seven passes used to each make for themselves —
 /// the panic flag on the context and the block's own bypass — is made once
-/// here instead, since a block that says "bypass" bypasses the whole chain.
+/// here instead. The result also controls the limiter in the meter pass.
 @inline(__always)
 private func rackApplyChain(
     context: UnsafeMutablePointer<TapRenderContext>,
     block: UnsafeMutablePointer<DSPBlock>,
     buffers: UnsafeMutableAudioBufferListPointer
-) {
-    guard !rack_bool_load(&context.pointee.bypass) else { return }
-    guard !block.pointee.isBypassed else { return }
+) -> Bool {
+    guard !rack_bool_load(&context.pointee.bypass), !block.pointee.isBypassed else { return false }
 
     rackProcess(context: context, block: block, buffers: buffers)
     rackProcessSaturation(context: context, block: block, buffers: buffers)
@@ -521,9 +539,7 @@ private func rackApplyChain(
     rackProcessDelay(context: context, block: block, buffers: buffers)
     rackProcessWidth(context: context, block: block, buffers: buffers)
     rackProcessCrossfeed(context: context, block: block, buffers: buffers)
-    // Last, and it has to be last: every stage above it can raise the level,
-    // and a limiter with anything after it is not a ceiling.
-    rackProcessLimiter(context: context, block: block, buffers: buffers)
+    return true
 }
 
 /// The always-on tail of every render, run whether or not the chain above was
@@ -539,21 +555,158 @@ private func rackApplyChain(
 @inline(__always)
 private func rackMeasureAndCapture(
     context: UnsafeMutablePointer<TapRenderContext>,
-    buffers: UnsafeMutableAudioBufferListPointer
+    buffers: UnsafeMutableAudioBufferListPointer,
+    limiterBlock: UnsafeMutablePointer<DSPBlock>?
 ) {
-    let version = rack_u64_load(&context.pointee.meterVersion)
-    rack_u64_store_release(&context.pointee.meterVersion, version &+ 1)
-    if !rackMeasureLevels(context: context, buffers: buffers) {
+    let correlation = rack_bool_load(&context.pointee.correlationEnabled)
+    let valid: Bool
+    if buffers.count == 1 {
+        let stereo = buffers[0]
+        let frameBytes = 2 * MemoryLayout<Float>.size
+        if stereo.mNumberChannels == 2, let data = stereo.mData,
+           stereo.mDataByteSize > 0, Int(stereo.mDataByteSize) % frameBytes == 0 {
+            let left = data.assumingMemoryBound(to: Float.self)
+            valid = rackLimitAndMeasureStereo(
+                context: context, left: left, right: left + 1,
+                frameCount: Int(stereo.mDataByteSize) / frameBytes, stride: 2,
+                limiter: limiterBlock?.pointee.limiter, correlation: correlation
+            )
+        } else {
+            valid = rackLimitAndMeasureFallback(
+                context: context, buffers: buffers, limiterBlock: limiterBlock, correlation: correlation
+            )
+        }
+    } else if buffers.count == 2,
+              buffers[0].mNumberChannels == 1, buffers[1].mNumberChannels == 1,
+              let left = buffers[0].mData, let right = buffers[1].mData,
+              buffers[0].mDataByteSize == buffers[1].mDataByteSize {
+        valid = rackLimitAndMeasureStereo(
+            context: context, left: left.assumingMemoryBound(to: Float.self),
+            right: right.assumingMemoryBound(to: Float.self),
+            frameCount: Int(buffers[0].mDataByteSize) / MemoryLayout<Float>.size, stride: 1,
+            limiter: limiterBlock?.pointee.limiter, correlation: correlation
+        )
+    } else {
+        valid = rackLimitAndMeasureFallback(
+            context: context, buffers: buffers, limiterBlock: limiterBlock, correlation: correlation
+        )
+    }
+
+    if !valid {
         rack_bool_store(&context.pointee.bypass, true)
         rackResetRunningState(context: context)
         rack_u64_add(&context.pointee.dspFaults, 1)
         silenceAll(buffers)
     }
 
-    rackMeasureCorrelation(context: context, buffers: buffers)
-    rack_u64_store_release(&context.pointee.meterVersion, version &+ 2)
+    context.publishMeterTotals()
     rackCaptureGoniometer(context: context, buffers: buffers)
     rackCaptureSpectrum(context: context, buffers: buffers)
+}
+
+/// Common stereo layouts need only one walk. The limiter is last in the
+/// chain, so peak, VU, fault detection and correlation all see its output.
+@inline(__always)
+private func rackLimitAndMeasureStereo(
+    context: UnsafeMutablePointer<TapRenderContext>,
+    left: UnsafeMutablePointer<Float>,
+    right: UnsafeMutablePointer<Float>,
+    frameCount: Int,
+    stride: Int,
+    limiter: LimiterCoefficients?,
+    correlation: Bool
+) -> Bool {
+    var gain = context.pointee.limiterGain
+    let limiting: Bool
+    let ceiling: Float
+    let release: Float
+    if let limiter {
+        limiting = limiter.isActive || gain < 1
+        ceiling = limiter.isActive ? limiter.ceiling : .greatestFiniteMagnitude
+        release = limiter.releaseCoefficient
+    } else {
+        limiting = false
+        ceiling = 1
+        release = 1
+    }
+
+    var peakLeft: Float = 0
+    var peakRight: Float = 0
+    var sumLeft: Float = 0
+    var sumRight: Float = 0
+    var combinedMagnitude: Float = 0
+    var sumLR: Float = 0
+    var sumLL: Float = 0
+    var sumRR: Float = 0
+    for frame in 0..<frameCount {
+        let index = frame * stride
+        var l = left[index]
+        var r = right[index]
+        var magnitudeLeft = abs(l)
+        var magnitudeRight = abs(r)
+        if limiting {
+            gain = rackLimiterGain(
+                gain, peak: max(magnitudeLeft, magnitudeRight), ceiling: ceiling, release: release
+            )
+            if gain != 1 {
+                l *= gain
+                r *= gain
+                left[index] = l
+                right[index] = r
+                magnitudeLeft = abs(l)
+                magnitudeRight = abs(r)
+            }
+        }
+
+        if magnitudeLeft > peakLeft { peakLeft = magnitudeLeft }
+        if magnitudeRight > peakRight { peakRight = magnitudeRight }
+        sumLeft += magnitudeLeft
+        sumRight += magnitudeRight
+        if stride == 2 { combinedMagnitude += magnitudeLeft + magnitudeRight }
+        if correlation {
+            sumLR += l * r
+            sumLL += l * l
+            sumRR += r * r
+        }
+    }
+
+    if limiting { rackPublishLimiterGain(context: context, gain: gain) }
+
+    // A Float sum propagates both NaN and infinity. For planar buffers the
+    // left channel was historically published before checking the right one.
+    guard sumLeft.isFinite, combinedMagnitude.isFinite else { return false }
+    rackPublishLevel(
+        peak: peakLeft, sum: sumLeft, count: UInt64(frameCount),
+        peakBits: &context.pointee.peakLeftBits,
+        magnitude: &context.pointee.localMeterTotals.leftMagnitude,
+        sampleCount: &context.pointee.localMeterTotals.leftCount
+    )
+    guard sumRight.isFinite else { return false }
+    rackPublishLevel(
+        peak: peakRight, sum: sumRight, count: UInt64(frameCount),
+        peakBits: &context.pointee.peakRightBits,
+        magnitude: &context.pointee.localMeterTotals.rightMagnitude,
+        sampleCount: &context.pointee.localMeterTotals.rightCount
+    )
+    if correlation, sumLR.isFinite, sumLL.isFinite, sumRR.isFinite {
+        context.pointee.localMeterTotals.lr += Double(sumLR)
+        context.pointee.localMeterTotals.ll += Double(sumLL)
+        context.pointee.localMeterTotals.rr += Double(sumRR)
+    }
+    return true
+}
+
+@inline(__always)
+private func rackLimitAndMeasureFallback(
+    context: UnsafeMutablePointer<TapRenderContext>,
+    buffers: UnsafeMutableAudioBufferListPointer,
+    limiterBlock: UnsafeMutablePointer<DSPBlock>?,
+    correlation: Bool
+) -> Bool {
+    if let limiterBlock { rackProcessLimiter(context: context, block: limiterBlock, buffers: buffers) }
+    guard rackMeasureLevels(context: context, buffers: buffers) else { return false }
+    if correlation { rackMeasureCorrelation(context: context, buffers: buffers) }
+    return true
 }
 
 /// Hand the analyzer what is leaving the machine.
@@ -620,7 +773,6 @@ private func rackProcess(
     block: UnsafeMutablePointer<DSPBlock>,
     buffers: UnsafeMutableAudioBufferListPointer
 ) {
-    let coefficients = block.sectionsBuffer
     let smoothing = context.pointee.dsp.smoothingCoefficient
     let output = block.pointee.outputGain
 
@@ -630,57 +782,55 @@ private func rackProcess(
     let targetLeft = output * block.pointee.leftGain
     let targetRight = output * block.pointee.rightGain
 
-    withUnsafeMutablePointer(to: &context.pointee.dsp) { dsp in
-        let leftFilters = withUnsafeMutablePointer(to: &dsp.pointee.left) { $0.filtersBuffer }
-        let rightFilters = withUnsafeMutablePointer(to: &dsp.pointee.right) { $0.filtersBuffer }
+    var leftGain = context.pointee.dsp.leftGain
+    var rightGain = context.pointee.dsp.rightGain
 
-        var index = 0
-        while index < buffers.count {
-            let buffer = buffers[index]
-            guard let data = buffer.mData, buffer.mDataByteSize > 0 else {
-                index += 1
-                continue
-            }
-            let samples = data.assumingMemoryBound(to: Float.self)
-            let channels = Int(max(buffer.mNumberChannels, 1))
-            let frameCount = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
-
-            if channels >= 2 {
-                // Interleaved: this one buffer carries both channels.
-                rackProcessChannel(
-                    samples: samples, frameCount: frameCount, stride: channels,
-                    filters: leftFilters, coefficients: coefficients,
-                    gain: &dsp.pointee.leftGain, targetGain: targetLeft,
-                    smoothing: smoothing
-                )
-                rackProcessChannel(
-                    samples: samples + 1, frameCount: frameCount, stride: channels,
-                    filters: rightFilters, coefficients: coefficients,
-                    gain: &dsp.pointee.rightGain, targetGain: targetRight,
-                    smoothing: smoothing
-                )
-            } else if index % 2 == 1 {
-                // Deinterleaved: even buffers are left, odd are right.
-                // Spelled out rather than selected with a ternary, because an
-                // inout argument cannot be chosen by one.
-                rackProcessChannel(
-                    samples: samples, frameCount: frameCount, stride: 1,
-                    filters: rightFilters, coefficients: coefficients,
-                    gain: &dsp.pointee.rightGain, targetGain: targetRight,
-                    smoothing: smoothing
-                )
-            } else {
-                rackProcessChannel(
-                    samples: samples, frameCount: frameCount, stride: 1,
-                    filters: leftFilters, coefficients: coefficients,
-                    gain: &dsp.pointee.leftGain, targetGain: targetLeft,
-                    smoothing: smoothing
-                )
-            }
-
-            index += 1
+    @inline(__always)
+    func processLeft(_ samples: UnsafeMutablePointer<Float>, frames: Int, stride: Int) {
+        withUnsafeMutablePointer(to: &context.pointee.dsp.left) { channel in
+            rackProcessChannel(
+                samples: samples, frameCount: frames, stride: stride, channel: channel, block: block,
+                gain: &leftGain, targetGain: targetLeft, smoothing: smoothing
+            )
         }
     }
+
+    @inline(__always)
+    func processRight(_ samples: UnsafeMutablePointer<Float>, frames: Int, stride: Int) {
+        withUnsafeMutablePointer(to: &context.pointee.dsp.right) { channel in
+            rackProcessChannel(
+                samples: samples, frameCount: frames, stride: stride, channel: channel, block: block,
+                gain: &rightGain, targetGain: targetRight, smoothing: smoothing
+            )
+        }
+    }
+
+    var index = 0
+    while index < buffers.count {
+        let buffer = buffers[index]
+        guard let data = buffer.mData, buffer.mDataByteSize > 0 else {
+            index += 1
+            continue
+        }
+        let samples = data.assumingMemoryBound(to: Float.self)
+        let channels = Int(max(buffer.mNumberChannels, 1))
+        let frameCount = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
+
+        if channels >= 2 {
+            // Interleaved: this one buffer carries both channels.
+            processLeft(samples, frames: frameCount, stride: channels)
+            processRight(samples + 1, frames: frameCount, stride: channels)
+        } else if index % 2 == 1 {
+            // Deinterleaved: even buffers are left, odd are right.
+            processRight(samples, frames: frameCount, stride: 1)
+        } else {
+            processLeft(samples, frames: frameCount, stride: 1)
+        }
+
+        index += 1
+    }
+    context.pointee.dsp.leftGain = leftGain
+    context.pointee.dsp.rightGain = rightGain
 }
 
 /// Walks every buffer, handing each stereo frame to `mix` as a pair of
@@ -779,6 +929,7 @@ private func rackMixStreams(
 
     let smoothing = context.pointee.dsp.smoothingCoefficient
     let targetGains = block.streamGainsBuffer
+    let feedback = block.pointee.feedback
 
     withUnsafeMutablePointer(to: &context.pointee.dsp) { dsp in
         let currentGains = dsp.streamGainsBuffer
@@ -802,8 +953,8 @@ private func rackMixStreams(
             // than merely tolerable — a howl takes tens of milliseconds to
             // become loud, and acting on this buffer's own measurement would
             // mean measuring a signal we had already changed.
-            let isMicStream = Int32(stream) == block.pointee.feedback.micStream
-            if isMicStream, block.pointee.feedback.isActive {
+            let measureMic = feedback.isActive && Int32(stream) == feedback.micStream
+            if measureMic {
                 wanted *= context.pointee.feedback.duckGain
             }
 
@@ -823,50 +974,78 @@ private func rackMixStreams(
                 let availableFrames = min(
                     frameCount, Int(source.mDataByteSize) / MemoryLayout<Float>.size
                 )
-                // Accumulated in the loop that was already reading these
-                // samples: two adds and a comparison per frame, and only for a
-                // mono source, which in practice means only for the microphone.
-                var sumOfSquares: Float = 0
-                var micPeak: Float = 0
-                var frame = 0
-                while frame < availableFrames {
-                    gain = rackSmooth(gain, toward: wanted, coefficient: smoothing)
-                    let raw = samples[frame]
-                    if isMicStream {
-                        sumOfSquares += raw * raw
-                        let magnitude = abs(raw)
-                        if magnitude > micPeak { micPeak = magnitude }
-                    }
-                    let value = raw * gain
+                @inline(__always)
+                func mixMono(_ frame: Int, _ value: Float) {
                     let base = frame * channels
                     target[base] += value
                     target[base + 1] += value
-                    frame += 1
                 }
 
-                if isMicStream, availableFrames > 0 {
+                if measureMic, availableFrames > 0 {
+                    // Measure the unscaled mic only while the guard is active.
+                    var sumOfSquares: Float = 0
+                    var micPeak: Float = 0
+                    let ramping = gain != wanted
+                    for frame in 0..<availableFrames {
+                        if ramping { gain = rackSmooth(gain, toward: wanted, coefficient: smoothing) }
+                        let raw = samples[frame]
+                        sumOfSquares += raw * raw
+                        let magnitude = abs(raw)
+                        if magnitude > micPeak { micPeak = magnitude }
+                        mixMono(frame, raw * gain)
+                    }
+
                     rackAdvanceFeedbackGuard(
-                        context: context,
-                        block: block,
-                        sumOfSquares: sumOfSquares,
-                        peak: micPeak,
-                        frameCount: availableFrames
+                        context: context, coefficients: feedback,
+                        sumOfSquares: sumOfSquares, peak: micPeak, frameCount: availableFrames
                     )
+                } else if gain == wanted {
+                    for frame in 0..<availableFrames { mixMono(frame, samples[frame] * gain) }
+                } else {
+                    for frame in 0..<availableFrames {
+                        gain = rackSmooth(gain, toward: wanted, coefficient: smoothing)
+                        mixMono(frame, samples[frame] * gain)
+                    }
                 }
             } else {
                 let available = min(
                     sampleCount, Int(source.mDataByteSize) / MemoryLayout<Float>.size
                 )
-                var i = 0
-                while i < available {
-                    // Ramped per frame rather than per sample so the two channels
-                    // of a frame get the same gain — a gain that changes between
-                    // L and R shifts the stereo image while it moves.
-                    if i % channels == 0 {
-                        gain = rackSmooth(gain, toward: wanted, coefficient: smoothing)
+                if channels == 2 {
+                    // Both sides of a frame use the same gain. A trailing
+                    // partial frame gets the next ramp step for its left sample.
+                    let fullSamples = available & ~1
+                    var index = 0
+                    if gain == wanted {
+                        while index < fullSamples {
+                            target[index] += samples[index] * gain
+                            target[index + 1] += samples[index + 1] * gain
+                            index += 2
+                        }
+                    } else {
+                        while index < fullSamples {
+                            gain = rackSmooth(gain, toward: wanted, coefficient: smoothing)
+                            target[index] += samples[index] * gain
+                            target[index + 1] += samples[index + 1] * gain
+                            index += 2
+                        }
                     }
-                    target[i] += samples[i] * gain
-                    i += 1
+                    if fullSamples < available {
+                        gain = rackSmooth(gain, toward: wanted, coefficient: smoothing)
+                        target[fullSamples] += samples[fullSamples] * gain
+                    }
+                } else if gain == wanted {
+                    for index in 0..<available { target[index] += samples[index] * gain }
+                } else {
+                    var index = 0
+                    while index < available {
+                        gain = rackSmooth(gain, toward: wanted, coefficient: smoothing)
+                        let end = min(index + channels, available)
+                        while index < end {
+                            target[index] += samples[index] * gain
+                            index += 1
+                        }
+                    }
                 }
             }
             currentGains[stream] = gain
@@ -886,12 +1065,12 @@ private func rackMixStreams(
 @inline(__always)
 private func rackAdvanceFeedbackGuard(
     context: UnsafeMutablePointer<TapRenderContext>,
-    block: UnsafeMutablePointer<DSPBlock>,
+    coefficients: FeedbackCoefficients,
     sumOfSquares: Float,
     peak: Float,
     frameCount: Int
 ) {
-    let coefficients = block.pointee.feedback
+    context.pointee.feedbackWasActive = true
     let rms = (sumOfSquares / Float(frameCount)).squareRoot()
     let elapsed = Float(frameCount) / coefficients.sampleRate
 
@@ -971,8 +1150,17 @@ private func rackMeasureLevels(
                 vuSumRight += right
                 vuCountLeft &+= 1
                 vuCountRight &+= 1
+                // The meters describe L/R. Still check any additional
+                // channels for nonfinite samples before they reach the DAC.
+                let end = min(i + stride, sampleCount)
+                var extra = i + 2
+                while extra < end {
+                    guard samples[extra].isFinite else { return false }
+                    extra += 1
+                }
                 i += stride
             }
+            if i < sampleCount, !samples[i].isFinite { return false }
         } else {
             var peak: Float = 0
             var vuSum: Float = 0
@@ -999,21 +1187,18 @@ private func rackMeasureLevels(
 
         guard magnitudeSum.isFinite else { return false }
 
-        if peakLeft > 0 {
-            rack_u32_store_max(&context.pointee.peakLeftBits, peakLeft.bitPattern)
-        }
-        if peakRight > 0 {
-            rack_u32_store_max(&context.pointee.peakRightBits, peakRight.bitPattern)
-        }
-
-        if vuCountLeft > 0 {
-            rackAccumulate(&context.pointee.vuMagnitudeSumLeftBits, vuSumLeft)
-            rackAccumulate(&context.pointee.vuSampleCountLeft, vuCountLeft)
-        }
-        if vuCountRight > 0 {
-            rackAccumulate(&context.pointee.vuMagnitudeSumRightBits, vuSumRight)
-            rackAccumulate(&context.pointee.vuSampleCountRight, vuCountRight)
-        }
+        rackPublishLevel(
+            peak: peakLeft, sum: vuSumLeft, count: UInt64(vuCountLeft),
+            peakBits: &context.pointee.peakLeftBits,
+            magnitude: &context.pointee.localMeterTotals.leftMagnitude,
+            sampleCount: &context.pointee.localMeterTotals.leftCount
+        )
+        rackPublishLevel(
+            peak: peakRight, sum: vuSumRight, count: UInt64(vuCountRight),
+            peakBits: &context.pointee.peakRightBits,
+            magnitude: &context.pointee.localMeterTotals.rightMagnitude,
+            sampleCount: &context.pointee.localMeterTotals.rightCount
+        )
 
         index += 1
     }
@@ -1023,9 +1208,9 @@ private func rackMeasureLevels(
 /// Accumulate the sums a phase-correlation coefficient needs: Σ(L·R),
 /// Σ(L²), Σ(R²).
 ///
-/// A separate pass from `rackMeasureLevels`, and necessarily so: peak and VU
-/// are per-channel quantities, computed one buffer at a time regardless of
-/// how the other channel is laid out. Correlation needs both channels of
+/// A separate fallback pass for layouts with unequal planes or buffers that
+/// the fused stereo pass cannot use. Peak and VU are per-channel quantities,
+/// while correlation needs both channels of
 /// the *same frame* multiplied together, which means the interleaved buffer
 /// (one buffer, both channels side by side) and the deinterleaved layout
 /// (two one-channel buffers, paired up) have to be walked differently —
@@ -1103,28 +1288,23 @@ private func rackMeasureCorrelation(
     // means this function is safe to call on its own too.
     guard sumLR.isFinite, sumLL.isFinite, sumRR.isFinite else { return }
 
-    rackAccumulate(&context.pointee.correlationSumLRBits, sumLR)
-    rackAccumulate(&context.pointee.correlationSumLLBits, sumLL)
-    rackAccumulate(&context.pointee.correlationSumRRBits, sumRR)
+    context.pointee.localMeterTotals.lr += Double(sumLR)
+    context.pointee.localMeterTotals.ll += Double(sumLL)
+    context.pointee.localMeterTotals.rr += Double(sumRR)
 }
 
-/// Add a buffer's `Float` sum to a cumulative `Double` in an atomic word.
-///
-/// Safe without a compare-exchange loop because the audio thread is the only
-/// writer — the same single-writer reasoning already used for
-/// `framesRendered` and `buffersRendered`. The atomics only need to make the
-/// result visible to the thread that later reads a snapshot. Release stores
-/// also ensure that observing a new total observes the preceding odd version.
+/// Publish a peak and accumulate the VU data locally, ready for the single
+/// versioned meter commit at the end of the render.
 @inline(__always)
-private func rackAccumulate(_ storage: UnsafeMutablePointer<RackAtomicU64>, _ delta: Float) {
-    let current = Double(bitPattern: rack_u64_load(storage))
-    rack_u64_store_release(storage, (current + Double(delta)).bitPattern)
-}
-
-/// Add `delta` to a plain count stored in an atomic word. Same single-writer
-/// reasoning as the float overload above.
-@inline(__always)
-private func rackAccumulate(_ storage: UnsafeMutablePointer<RackAtomicU64>, _ delta: UInt32) {
-    let current = rack_u64_load(storage)
-    rack_u64_store_release(storage, current &+ UInt64(delta))
+private func rackPublishLevel(
+    peak: Float,
+    sum: Float,
+    count: UInt64,
+    peakBits: UnsafeMutablePointer<RackAtomicU32>,
+    magnitude: inout Double,
+    sampleCount: inout UInt64
+) {
+    if peak > 0 { rack_u32_store_max(peakBits, peak.bitPattern) }
+    magnitude += Double(sum)
+    sampleCount &+= count
 }

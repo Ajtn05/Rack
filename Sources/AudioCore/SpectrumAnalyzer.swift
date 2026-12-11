@@ -36,6 +36,14 @@ final class SpectrumAnalyzer {
         count: bandCount
     )
 
+    /// Precomputed silent level array (`-.infinity` for every band).
+    static let silentLevels = [Float](repeating: -.infinity, count: bandCount)
+
+    private struct BandBinRange {
+        let first: Int
+        let last: Int
+    }
+
     let size: Int
 
     private let log2n: vDSP_Length
@@ -49,6 +57,9 @@ final class SpectrumAnalyzer {
     private let realPart: UnsafeMutablePointer<Float>
     private let imaginaryPart: UnsafeMutablePointer<Float>
     private let power: UnsafeMutablePointer<Float>
+
+    private var cachedSampleRate: Double = 0
+    private var cachedBinRanges: [BandBinRange] = []
 
     private var half: Int { size / 2 }
 
@@ -99,6 +110,17 @@ final class SpectrumAnalyzer {
         _ samples: UnsafePointer<Float>,
         sampleRate: Double
     ) -> [Float] {
+        guard sampleRate.isFinite, sampleRate > 0 else {
+            return Self.silentLevels
+        }
+
+        // Silence skips the entire FFT and folding pass.
+        var maxMagnitude: Float = 0
+        vDSP_maxmgv(samples, 1, &maxMagnitude, vDSP_Length(size))
+        if maxMagnitude == 0 {
+            return Self.silentLevels
+        }
+
         vDSP_vmul(samples, 1, window, 1, windowed, 1, vDSP_Length(size))
 
         // Real-to-complex: the real input is reinterpreted as interleaved
@@ -121,10 +143,19 @@ final class SpectrumAnalyzer {
 
         return Self.fold(
             power: power,
-            binCount: half,
-            size: size,
-            sampleRate: sampleRate
+            binRanges: binRanges(forSampleRate: sampleRate),
+            size: size
         )
+    }
+
+    private func binRanges(forSampleRate sampleRate: Double) -> [BandBinRange] {
+        if sampleRate == cachedSampleRate, cachedBinRanges.count == Self.bandCount {
+            return cachedBinRanges
+        }
+        let ranges = Self.computeBinRanges(binCount: half, size: size, sampleRate: sampleRate)
+        cachedSampleRate = sampleRate
+        cachedBinRanges = ranges
+        return ranges
     }
 
     // MARK: - Bins to bands
@@ -140,12 +171,52 @@ final class SpectrumAnalyzer {
         size: Int,
         sampleRate: Double
     ) -> [Float] {
-        guard binCount > 0, size > 0, sampleRate > 0 else {
-            return Array(repeating: -.infinity, count: bandCount)
+        guard binCount > 0, size > 0, sampleRate.isFinite, sampleRate > 0 else {
+            return silentLevels
         }
+        let binRanges = computeBinRanges(binCount: binCount, size: size, sampleRate: sampleRate)
+        return fold(power: power, binRanges: binRanges, size: size)
+    }
 
+    private static func computeBinRanges(
+        binCount: Int,
+        size: Int,
+        sampleRate: Double
+    ) -> [BandBinRange] {
         let binWidth = sampleRate / Double(size)
+        var ranges: [BandBinRange] = []
+        ranges.reserveCapacity(bandCount)
 
+        for band in 0..<bandCount {
+            let (low, high) = bandEdgeFrequencies[band]
+            var first = Int((low / binWidth).rounded(.up))
+            var last = Int((high / binWidth).rounded(.down))
+
+            // Below about 60 Hz a third-octave band is narrower than one bin,
+            // so no bin centre lands inside it and the band would read as
+            // silence. It takes the nearest bin instead, which is what every
+            // analyzer of this size does: the bottom two or three bands share
+            // bins with their neighbours and cannot truly be told apart.
+            if first > last {
+                let nearest = Int((sqrt(low * high) / binWidth).rounded())
+                first = nearest
+                last = nearest
+            }
+
+            // Bin zero is DC — an offset, not a pitch — and never belongs to a
+            // band. Nyquist is not displayed either.
+            first = max(first, 1)
+            last = min(last, binCount - 1)
+            ranges.append(BandBinRange(first: first, last: last))
+        }
+        return ranges
+    }
+
+    private static func fold(
+        power: UnsafePointer<Float>,
+        binRanges: [BandBinRange],
+        size: Int
+    ) -> [Float] {
         // Turns a *sum* of bin powers into the squared amplitude of a sine
         // spread across them, so a full-scale sine reads 0 dB.
         //
@@ -166,38 +237,23 @@ final class SpectrumAnalyzer {
         var levels: [Float] = []
         levels.reserveCapacity(bandCount)
 
-        for band in 0..<bandCount {
-            let (low, high) = bandEdges(band)
-            var first = Int((low / binWidth).rounded(.up))
-            var last = Int((high / binWidth).rounded(.down))
-
-            // Below about 60 Hz a third-octave band is narrower than one bin,
-            // so no bin centre lands inside it and the band would read as
-            // silence. It takes the nearest bin instead, which is what every
-            // analyzer of this size does: the bottom two or three bands share
-            // bins with their neighbours and cannot truly be told apart.
-            if first > last {
-                let nearest = Int((sqrt(low * high) / binWidth).rounded())
-                first = nearest
-                last = nearest
-            }
-
-            // Bin zero is DC — an offset, not a pitch — and never belongs to a
-            // band. Nyquist is not displayed either.
-            first = max(first, 1)
-            last = min(last, binCount - 1)
-
-            guard first <= last else {
+        for range in binRanges {
+            guard range.first <= range.last else {
                 levels.append(-.infinity)
                 continue
             }
 
-            var total = 0.0
-            for bin in first...last {
-                total += Double(power[bin])
+            let count = range.last - range.first + 1
+            let sum: Float
+            if count == 1 {
+                sum = power[range.first]
+            } else {
+                var total: Float = 0
+                vDSP_sve(power + range.first, 1, &total, vDSP_Length(count))
+                sum = total
             }
 
-            let squaredAmplitude = total * scale
+            let squaredAmplitude = Double(sum) * scale
             levels.append(
                 squaredAmplitude > 0 ? Float(10 * log10(squaredAmplitude)) : -.infinity
             )
@@ -211,11 +267,8 @@ final class SpectrumAnalyzer {
     /// Geometric midpoints between neighbouring centres, which is what makes
     /// the bands tile the axis without gaps or overlap.
     static func bandEdges(_ band: Int) -> (low: Double, high: Double) {
-        guard bandFrequencies.indices.contains(band) else { return (0, 0) }
-        let centre = bandFrequencies[band]
-        // Constant ratio, so half a step either way is one square root of it.
-        let halfStep = (bandRatio).squareRoot()
-        return (centre / halfStep, centre * halfStep)
+        guard bandEdgeFrequencies.indices.contains(band) else { return (0, 0) }
+        return bandEdgeFrequencies[band]
     }
 
     /// The ratio between neighbouring centres. Three decades over thirty steps
@@ -223,4 +276,11 @@ final class SpectrumAnalyzer {
     static let bandRatio: Double = pow(
         10, 3 / Double(bandCount - 1)
     )
+
+    static let halfBandRatio: Double = bandRatio.squareRoot()
+
+    /// Precomputed lower and upper edge frequencies for every band.
+    static let bandEdgeFrequencies: [(low: Double, high: Double)] = bandFrequencies.map { centre in
+        (centre / halfBandRatio, centre * halfBandRatio)
+    }
 }

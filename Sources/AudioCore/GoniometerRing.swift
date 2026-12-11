@@ -55,6 +55,37 @@ func rackGoniometerPush(
     // is enough; the release below is what the reader synchronises against.
     var position = rack_u64_load(&ring.pointee.written)
 
+    // Announce the whole range before replacing any payload. Common stereo
+    // layouts report one span; unusual lists can contribute several spans.
+    var frameCount: UInt64 = 0
+    rackWalkGoniometerSpans(buffers: buffers) { _, _, count, _ in
+        frameCount &+= UInt64(count)
+    }
+    guard frameCount > 0 else { return }
+    rack_u64_store(&ring.pointee.writing, position &+ frameCount)
+    rack_fence_release()
+
+    rackWalkGoniometerSpans(buffers: buffers) { left, right, count, stride in
+        var frame = 0
+        while frame < count {
+            let offset = frame * stride
+            let pair = UInt64(left[offset].bitPattern) | (UInt64(right[offset].bitPattern) << 32)
+            rack_u64_store(storage + Int(position & mask), pair)
+            position &+= 1
+            frame += 1
+        }
+    }
+
+    rack_u64_store_release(&ring.pointee.written, position)
+}
+
+/// The stereo spans that contribute to the ring, reused to announce the
+/// payload size before copying it. The shorter plane bounds a planar span.
+@inline(__always)
+private func rackWalkGoniometerSpans(
+    buffers: UnsafeMutableAudioBufferListPointer,
+    _ visit: (UnsafePointer<Float>, UnsafePointer<Float>, Int, Int) -> Void
+) {
     var index = 0
     while index < buffers.count {
         let buffer = buffers[index]
@@ -67,50 +98,22 @@ func rackGoniometerPush(
         let frameCount = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
 
         if channels >= 2 {
-            rack_u64_store_release(&ring.pointee.writing, position &+ UInt64(frameCount))
-            // Interleaved: both channels of a frame sit side by side.
-            var frame = 0
-            while frame < frameCount {
-                let leftIndex = frame * channels
-                let pair = UInt64(samples[leftIndex].bitPattern)
-                    | (UInt64(samples[leftIndex + 1].bitPattern) << 32)
-                rack_u64_store_release(storage + Int(position & mask), pair)
-                position &+= 1
-                frame += 1
-            }
+            visit(samples, samples + 1, frameCount, channels)
         } else if index % 2 == 0, index + 1 < buffers.count {
-            // Deinterleaved: even buffers are left, odd are right. A buffer
-            // with no partner contributes nothing rather than being paired
-            // with the wrong stream.
+            // Even buffers are left and odd buffers are right. A buffer with
+            // no partner contributes nothing.
             let rightBuffer = buffers[index + 1]
-            guard let rightData = rightBuffer.mData, rightBuffer.mDataByteSize > 0 else {
+            if let rightData = rightBuffer.mData, rightBuffer.mDataByteSize > 0 {
+                let right = rightData.assumingMemoryBound(to: Float.self)
+                let pairedFrames = min(
+                    frameCount, Int(rightBuffer.mDataByteSize) / MemoryLayout<Float>.size
+                )
+                visit(samples, right, pairedFrames, 1)
                 index += 1
-                continue
             }
-            let rightSamples = rightData.assumingMemoryBound(to: Float.self)
-            // Bounded by the shorter of the pair, the same reason
-            // `rackWalkStereoPairs` bounds its own walk — reading past the end
-            // of the right buffer would put whatever the allocator left there
-            // on the goniometer's face.
-            let pairedFrames = min(
-                frameCount, Int(rightBuffer.mDataByteSize) / MemoryLayout<Float>.size
-            )
-            rack_u64_store_release(&ring.pointee.writing, position &+ UInt64(pairedFrames))
-            var frame = 0
-            while frame < pairedFrames {
-                let pair = UInt64(samples[frame].bitPattern)
-                    | (UInt64(rightSamples[frame].bitPattern) << 32)
-                rack_u64_store_release(storage + Int(position & mask), pair)
-                position &+= 1
-                frame += 1
-            }
-            index += 1
         }
-
         index += 1
     }
-
-    rack_u64_store_release(&ring.pointee.written, position)
 }
 
 // MARK: - The owning side
@@ -147,9 +150,10 @@ final class GoniometerRing: @unchecked Sendable {
     /// Allocated once alongside `storage`, and freed by the same `deinit`,
     /// rather than a fresh allocation on every call: the snapshot is polled at
     /// display rate whenever the goniometer or oscilloscope is showing, and a
-    /// malloc/free pair per frame buys nothing. Sized to the full ring so no
-    /// legal `count` can outgrow it.
-    private let scratch: UnsafeMutablePointer<GoniometerSample>
+    /// malloc/free pair per frame buys nothing. Starts at the typical window
+    /// size and grows on the single reader's side when needed.
+    private var scratch: UnsafeMutablePointer<GoniometerSample>
+    private var scratchCapacity: Int
 
     init(capacity: Int = GoniometerRing.defaultCapacity) {
         var rounded = 1
@@ -159,8 +163,12 @@ final class GoniometerRing: @unchecked Sendable {
         storage = .allocate(capacity: rounded)
         storage.initialize(repeating: RackAtomicU64(), count: rounded)
 
-        scratch = .allocate(capacity: rounded)
-        scratch.initialize(repeating: GoniometerSample(left: 0, right: 0), count: rounded)
+        let initialScratchCapacity = min(rounded, 512)
+        scratchCapacity = initialScratchCapacity
+        scratch = .allocate(capacity: initialScratchCapacity)
+        scratch.initialize(
+            repeating: GoniometerSample(left: 0, right: 0), count: initialScratchCapacity
+        )
 
         header = .allocate(capacity: 1)
         header.initialize(to: GoniometerRingBuffer())
@@ -176,7 +184,7 @@ final class GoniometerRing: @unchecked Sendable {
         header.deallocate()
         storage.deinitialize(count: capacity)
         storage.deallocate()
-        scratch.deinitialize(count: capacity)
+        scratch.deinitialize(count: scratchCapacity)
         scratch.deallocate()
     }
 
@@ -196,24 +204,31 @@ final class GoniometerRing: @unchecked Sendable {
     ///   and must not be used. Same detection `SpectrumRing.snapshot` uses.
     func snapshot(into destination: UnsafeMutablePointer<GoniometerSample>, count: Int) -> Bool {
         guard count > 0, count <= capacity else { return false }
-
-        let before = rack_u64_load_acquire(&header.pointee.written)
+        let before = written
         guard before >= UInt64(count) else { return false }
+        return copySnapshot(into: destination, count: count, written: before)
+    }
 
+    private func copySnapshot(
+        into destination: UnsafeMutablePointer<GoniometerSample>, count: Int, written before: UInt64
+    ) -> Bool {
         let start = before &- UInt64(count)
-        guard rack_u64_load_acquire(&header.pointee.writing) &- start <= UInt64(capacity) else {
+        guard rack_u64_load(&header.pointee.writing) &- start <= UInt64(capacity) else {
             return false
         }
         let mask = UInt64(capacity - 1)
         for offset in 0..<count {
-            let pair = rack_u64_load_acquire(storage + Int((start &+ UInt64(offset)) & mask))
+            let pair = rack_u64_load(storage + Int((start &+ UInt64(offset)) & mask))
             destination[offset] = GoniometerSample(
                 left: Float(bitPattern: UInt32(truncatingIfNeeded: pair)),
                 right: Float(bitPattern: UInt32(truncatingIfNeeded: pair >> 32))
             )
         }
 
-        let after = rack_u64_load_acquire(&header.pointee.writing)
+        // Any observed overwrite synchronizes with its writer's announcement
+        // through the payload and the two fences, even during an in-flight lap.
+        rack_fence_acquire()
+        let after = rack_u64_load(&header.pointee.writing)
         return after &- start <= UInt64(capacity)
     }
 
@@ -224,8 +239,28 @@ final class GoniometerRing: @unchecked Sendable {
     /// scratch buffer rather than allocating one per call. The returned array
     /// is a fresh copy, which is what makes it safe to hand anywhere.
     func snapshot(count: Int) -> [GoniometerSample]? {
+        snapshot(count: count, after: nil)?.samples
+    }
+
+    func snapshot(count: Int, after lastWritten: UInt64) -> (samples: [GoniometerSample], written: UInt64)? {
+        snapshot(count: count, after: Optional(lastWritten))
+    }
+
+    private func snapshot(
+        count: Int, after lastWritten: UInt64?
+    ) -> (samples: [GoniometerSample], written: UInt64)? {
         guard count > 0, count <= capacity else { return nil }
-        guard snapshot(into: scratch, count: count) else { return nil }
-        return Array(UnsafeBufferPointer(start: scratch, count: count))
+        let before = written
+        guard before != lastWritten, before >= UInt64(count) else { return nil }
+
+        if count > scratchCapacity {
+            scratch.deinitialize(count: scratchCapacity)
+            scratch.deallocate()
+            scratch = .allocate(capacity: count)
+            scratch.initialize(repeating: GoniometerSample(left: 0, right: 0), count: count)
+            scratchCapacity = count
+        }
+        guard copySnapshot(into: scratch, count: count, written: before) else { return nil }
+        return (Array(UnsafeBufferPointer(start: scratch, count: count)), before)
     }
 }

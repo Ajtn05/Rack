@@ -59,14 +59,7 @@ struct InputPanel: View {
                     )
                 }
 
-                // What the panel says depends on what is actually happening,
-                // because "use headphones" is advice and the other two are
-                // reports. A line that never changes is one that stops being
-                // read, and the case where the monitor is on and deliberately
-                // silent is exactly the one that needs explaining.
-                Text(advice)
-                    .font(engine.theme.typography.caption)
-                    .foregroundStyle(engine.theme.colors.labelSecondary)
+                FeedbackDuckIndicator(engine: engine)
             }
         }
     }
@@ -82,6 +75,16 @@ struct InputPanel: View {
         if engine.isDuckingFeedback { return "DUCKING" }
         if engine.isMicHeldForFeedback { return "HELD" }
         return nil
+    }
+}
+
+private struct FeedbackDuckIndicator: View {
+    let engine: EngineController
+
+    var body: some View {
+        Text(advice)
+            .font(engine.theme.typography.caption)
+            .foregroundStyle(engine.theme.colors.labelSecondary)
     }
 
     private var advice: String {

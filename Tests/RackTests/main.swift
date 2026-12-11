@@ -108,6 +108,7 @@ runSpectrumTests()
 runGoniometerTests()
 runAnalyzerHandoffTests()
 runSpectrumBallisticsTests()
+runPowerAndSpeedTests()
 // Headless runs exercise the audio and model code without invoking AppKit
 // appearance resolution or SwiftUI image rendering.
 if !CommandLine.arguments.contains("--headless") {

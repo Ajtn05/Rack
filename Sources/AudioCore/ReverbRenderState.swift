@@ -11,8 +11,15 @@ struct ReverbLineState {
     let capacity: Int32
     var length: Int32 = 1
     var writeIndex: Int32 = 0
+    var unwrittenSlots: Int32 = 1
     var dampState: Float = 0
     var feedbackGain: Float = 0
+
+    mutating func silence() {
+        writeIndex = 0
+        unwrittenSlots = length
+        dampState = 0
+    }
 }
 
 /// The pre-delay tap: a plain, non-recirculating line ahead of the network.
@@ -21,29 +28,42 @@ struct ReverbPreDelayState {
     let capacity: Int32
     var length: Int32 = 1
     var writeIndex: Int32 = 0
+    var unwrittenSlots: Int32 = 1
+
+    mutating func silence() {
+        writeIndex = 0
+        unwrittenSlots = length
+    }
 }
 
 /// Realtime. Reads the sample about to be overwritten — which, because the
 /// pointer wraps every `length` writes, is exactly `length` samples old —
 /// applies the damping one-pole and the line's own decay gain, in that order.
 @inline(__always)
-private func readLine(_ line: inout ReverbLineState, dampingCoefficient: Float) -> Float {
+private func readLine(
+    _ line: inout ReverbLineState, dampingCoefficient: Float, oneMinusDamping: Float
+) -> Float {
+    // Until the first wrap, this slot may still hold samples from a prior
+    // preset or a fault. Start from silence without reading the old buffer.
+    guard line.unwrittenSlots == 0 else { return 0 }
     let delayed = line.buffer[Int(line.writeIndex)]
-    line.dampState = (1 - dampingCoefficient) * delayed + dampingCoefficient * line.dampState
+    line.dampState = oneMinusDamping * delayed + dampingCoefficient * line.dampState
     return line.dampState * line.feedbackGain
 }
 
 @inline(__always)
 private func writeLine(_ line: inout ReverbLineState, value: Float) {
     line.buffer[Int(line.writeIndex)] = value
+    if line.unwrittenSlots > 0 { line.unwrittenSlots -= 1 }
     line.writeIndex += 1
     if line.writeIndex >= line.length { line.writeIndex = 0 }
 }
 
 @inline(__always)
 private func stepPreDelay(_ state: inout ReverbPreDelayState, input: Float) -> Float {
-    let delayed = state.buffer[Int(state.writeIndex)]
+    let delayed = state.unwrittenSlots == 0 ? state.buffer[Int(state.writeIndex)] : 0
     state.buffer[Int(state.writeIndex)] = input
+    if state.unwrittenSlots > 0 { state.unwrittenSlots -= 1 }
     state.writeIndex += 1
     if state.writeIndex >= state.length { state.writeIndex = 0 }
     return delayed
@@ -64,6 +84,7 @@ struct ReverbVoiceState: CrossfadeVoice {
     var leftPreDelay: ReverbPreDelayState
     var rightPreDelay: ReverbPreDelayState
     var dampingCoefficient: Float = 0
+    var oneMinusDamping: Float = 1
 
     /// `ReverbPreset.index` this voice is currently designed for, or −1 for
     /// "never configured" — silent, and safe to repurpose immediately.
@@ -76,13 +97,19 @@ struct ReverbVoiceState: CrossfadeVoice {
             let capacity = Reverb.maximumLineSamples(forLine: index)
             let buffer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
             buffer.initialize(repeating: 0, count: capacity)
-            return ReverbLineState(buffer: buffer, capacity: Int32(capacity), length: Int32(capacity))
+            return ReverbLineState(
+                buffer: buffer, capacity: Int32(capacity),
+                length: Int32(capacity), unwrittenSlots: Int32(capacity)
+            )
         }
         func preDelay() -> ReverbPreDelayState {
             let capacity = Reverb.maximumPreDelaySamples()
             let buffer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
             buffer.initialize(repeating: 0, count: capacity)
-            return ReverbPreDelayState(buffer: buffer, capacity: Int32(capacity), length: Int32(capacity))
+            return ReverbPreDelayState(
+                buffer: buffer, capacity: Int32(capacity),
+                length: Int32(capacity), unwrittenSlots: Int32(capacity)
+            )
         }
         return ReverbVoiceState(
             leftLines: (line(0), line(1), line(2), line(3)),
@@ -106,17 +133,13 @@ struct ReverbVoiceState: CrossfadeVoice {
         rightPreDelay.buffer.deallocate()
     }
 
-    /// Adopt a preset and silence the network for it. Not realtime by
-    /// convention rather than necessity — it touches no allocation, but it
-    /// is meant to run once, at the instant `ReverbEngine` detects a switch,
-    /// not on every buffer.
+    /// Adopt a preset and silence the network at the instant `ReverbEngine`
+    /// switches voices. Only the line metadata changes.
     mutating func reconfigure(to coefficients: ReverbCoefficients) {
         func apply(_ line: inout ReverbLineState, length: Int32, gain: Float) {
             line.length = min(max(length, 1), line.capacity)
             line.feedbackGain = gain
-            line.writeIndex = 0
-            line.dampState = 0
-            line.buffer.update(repeating: 0, count: Int(line.capacity))
+            line.silence()
         }
         apply(&leftLines.0, length: coefficients.lineSamplesLeft.0, gain: coefficients.feedbackGains.0)
         apply(&leftLines.1, length: coefficients.lineSamplesLeft.1, gain: coefficients.feedbackGains.1)
@@ -129,13 +152,12 @@ struct ReverbVoiceState: CrossfadeVoice {
 
         let preDelayLength = min(max(coefficients.preDelaySamples, 1), leftPreDelay.capacity)
         leftPreDelay.length = preDelayLength
-        leftPreDelay.writeIndex = 0
-        leftPreDelay.buffer.update(repeating: 0, count: Int(leftPreDelay.capacity))
+        leftPreDelay.silence()
         rightPreDelay.length = min(preDelayLength, rightPreDelay.capacity)
-        rightPreDelay.writeIndex = 0
-        rightPreDelay.buffer.update(repeating: 0, count: Int(rightPreDelay.capacity))
+        rightPreDelay.silence()
 
         dampingCoefficient = coefficients.dampingCoefficient
+        oneMinusDamping = 1 - dampingCoefficient
         currentPresetIndex = coefficients.presetIndex
     }
 
@@ -144,22 +166,19 @@ struct ReverbVoiceState: CrossfadeVoice {
     /// what they were. Called when the effect wakes from the idle state
     /// `rackProcessReverb` drops it into once it is switched off, so the tail
     /// builds up from silence rather than replaying whatever the buffers
-    /// happened to freeze at. A bounded one-shot, run on a user action (the
-    /// effect being turned back on), never per buffer — the same class of
-    /// audio-thread buffer clear `reconfigure` already performs on a preset
-    /// switch.
+    /// happened to freeze at. As in `reconfigure`, each line treats its
+    /// first lap as silence while its writes replace the old contents.
     mutating func silence() {
-        func clear(_ line: inout ReverbLineState) {
-            line.writeIndex = 0
-            line.dampState = 0
-            line.buffer.update(repeating: 0, count: Int(line.capacity))
-        }
-        clear(&leftLines.0); clear(&leftLines.1); clear(&leftLines.2); clear(&leftLines.3)
-        clear(&rightLines.0); clear(&rightLines.1); clear(&rightLines.2); clear(&rightLines.3)
-        leftPreDelay.writeIndex = 0
-        leftPreDelay.buffer.update(repeating: 0, count: Int(leftPreDelay.capacity))
-        rightPreDelay.writeIndex = 0
-        rightPreDelay.buffer.update(repeating: 0, count: Int(rightPreDelay.capacity))
+        leftLines.0.silence()
+        leftLines.1.silence()
+        leftLines.2.silence()
+        leftLines.3.silence()
+        rightLines.0.silence()
+        rightLines.1.silence()
+        rightLines.2.silence()
+        rightLines.3.silence()
+        leftPreDelay.silence()
+        rightPreDelay.silence()
     }
 
     /// Realtime. One stereo frame through this voice's own network — pre-delay,
@@ -168,11 +187,14 @@ struct ReverbVoiceState: CrossfadeVoice {
     @inline(__always)
     mutating func process(inputLeft: Float, inputRight: Float) -> (Float, Float) {
         let damping = dampingCoefficient
+        let undamped = oneMinusDamping
         let wetLeft = processReverbChannel(
-            input: inputLeft, lines: &leftLines, preDelay: &leftPreDelay, dampingCoefficient: damping
+            input: inputLeft, lines: &leftLines, preDelay: &leftPreDelay,
+            dampingCoefficient: damping, oneMinusDamping: undamped
         )
         let wetRight = processReverbChannel(
-            input: inputRight, lines: &rightLines, preDelay: &rightPreDelay, dampingCoefficient: damping
+            input: inputRight, lines: &rightLines, preDelay: &rightPreDelay,
+            dampingCoefficient: damping, oneMinusDamping: undamped
         )
         return (wetLeft, wetRight)
     }
@@ -191,15 +213,15 @@ private func processReverbChannel(
     input: Float,
     lines: inout (ReverbLineState, ReverbLineState, ReverbLineState, ReverbLineState),
     preDelay: inout ReverbPreDelayState,
-    dampingCoefficient: Float
+    dampingCoefficient: Float,
+    oneMinusDamping: Float
 ) -> Float {
     let preDelayed = stepPreDelay(&preDelay, input: input)
 
-    let damping = dampingCoefficient
-    let d0 = readLine(&lines.0, dampingCoefficient: damping)
-    let d1 = readLine(&lines.1, dampingCoefficient: damping)
-    let d2 = readLine(&lines.2, dampingCoefficient: damping)
-    let d3 = readLine(&lines.3, dampingCoefficient: damping)
+    let d0 = readLine(&lines.0, dampingCoefficient: dampingCoefficient, oneMinusDamping: oneMinusDamping)
+    let d1 = readLine(&lines.1, dampingCoefficient: dampingCoefficient, oneMinusDamping: oneMinusDamping)
+    let d2 = readLine(&lines.2, dampingCoefficient: dampingCoefficient, oneMinusDamping: oneMinusDamping)
+    let d3 = readLine(&lines.3, dampingCoefficient: dampingCoefficient, oneMinusDamping: oneMinusDamping)
 
     let (m0, m1, m2, m3) = Reverb.hadamardMix(d0, d1, d2, d3)
 
@@ -211,7 +233,7 @@ private func processReverbChannel(
     // Averaged rather than summed: four lines' worth of decayed energy
     // adding in phase at the moment of an impulse would otherwise nearly
     // quadruple the level the wet/dry mix has to work with.
-    return (d0 + d1 + d2 + d3) * 0.25
+    return m0 * 0.5
 }
 
 /// Two `ReverbVoiceState`s and the crossfade between them — see

@@ -162,8 +162,8 @@ public struct SelectorRow: View {
     /// the way the rest of the row expects.
     private func cap(label: String, isSelected: Bool) -> some View {
         let isRaised = theme.chrome.buttonStyle == .raised
-
-        return legend(label)
+        let radius = capShadowRadius
+        let baseCap = legend(label)
             .opacity(0)
             .padding(.horizontal, theme.metrics.controlSpacing / 2)
             .frame(minWidth: theme.metrics.chipMinWidth, minHeight: capHeight)
@@ -175,14 +175,16 @@ public struct SelectorRow: View {
                         lineWidth: max(theme.chrome.borderWidth, 1)
                     )
             )
-            // A raised cap stands above the panel until it is pressed, at
-            // which point it goes down and takes its shadow with it.
-            .shadow(
-                color: isRaised && !isSelected ? theme.colors.panelShadow : .clear,
-                radius: capShadowRadius,
-                x: 0,
-                y: isRaised && !isSelected ? capShadowRadius * 0.7 : 0
-            )
+
+        // A raised cap stands above the panel until it is pressed, at
+        // which point it goes down and takes its shadow with it.
+        return shadowed(
+            baseCap,
+            when: isRaised && !isSelected,
+            color: theme.colors.panelShadow,
+            radius: radius,
+            y: radius * 0.7
+        )
     }
 
     /// Reused from the fader's own cap: this is the same idea — the height
@@ -205,11 +207,11 @@ public struct SelectorRow: View {
     /// light source on the same front panel and should agree about it.
     private func lamp(isLit: Bool) -> some View {
         let diameter = lampDiameter
+        let glowRadius = theme.metrics.displayGlowRadius * 0.7
         let glows = isLit
             && theme.chrome.displayStyle == .emissive
-            && theme.metrics.displayGlowRadius > 0
-
-        return Circle()
+            && glowRadius > 0
+        let baseLamp = Circle()
             .fill(isLit ? theme.colors.controlActive : theme.colors.controlIdle.opacity(0.3))
             .frame(width: diameter, height: diameter)
             .overlay(
@@ -219,10 +221,28 @@ public struct SelectorRow: View {
                         lineWidth: max(theme.chrome.borderWidth, 1) * 0.7
                     )
             )
-            .shadow(
-                color: glows ? theme.colors.displayGlow : .clear,
-                radius: glows ? theme.metrics.displayGlowRadius * 0.7 : 0
-            )
+
+        return shadowed(
+            baseLamp,
+            when: glows,
+            color: theme.colors.displayGlow,
+            radius: glowRadius
+        )
+    }
+
+    @ViewBuilder
+    private func shadowed(
+        _ view: some View,
+        when active: Bool,
+        color: Color,
+        radius: CGFloat,
+        y: CGFloat = 0
+    ) -> some View {
+        if active, color != .clear, radius > 0 {
+            view.shadow(color: color, radius: radius, x: 0, y: y)
+        } else {
+            view
+        }
     }
 
     /// Sized off the legend's own face rather than a fixed number, so a
