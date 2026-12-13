@@ -522,11 +522,15 @@ public actor SystemAudioTap {
                 micMonitor = newMonitor
                 publicationCount &+= 1
                 guard let liveSession = self.session else { return }
-                let liveNeedsRebuild = liveMicNeedsRebuild
-                    || TapSession.boundedProcesses(
+                let liveNeedsRebuild: Bool
+                if liveMicNeedsRebuild {
+                    liveNeedsRebuild = true
+                } else {
+                    liveNeedsRebuild = TapSession.boundedProcesses(
                         appMix.controlledProcessObjects(among: processes),
                         hasMicrophone: liveSession.hasMicStream
                     ) != liveSession.requestedProcesses
+                }
                 if liveNeedsRebuild {
                     await rebuild()
                 } else {
